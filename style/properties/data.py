@@ -51,6 +51,11 @@ PRIORITARY_PROPERTIES = set(
         "font-width",
         "font-style",
         "font-family",
+        # The variable-font axes the first available font is shaped with: `ex`,
+        # `ch`, `cap` and `ic` read that face's metrics at its optical size and
+        # variations, so a length on the same element must see them.
+        "font-optical-sizing",
+        "font-variation-settings",
         # color-scheme affects how system colors and light-dark() resolve.
         "color-scheme",
         # forced-color-adjust affects whether colors are adjusted.
@@ -112,6 +117,10 @@ PRIORITARY_PROPERTY_DEPENDENCIES = {
     "font-weight": ["appearance"],
     "font-width": ["appearance"],
     "font-style": ["appearance"],
+    # The optical size and variation axes change the first available font's
+    # metrics, like font-weight does.
+    "font-optical-sizing": ["appearance"],
+    "font-variation-settings": ["appearance"],
     # Writing-mode properties affect logical -> physical property conversions, but also
     # font metrics.
     "direction": [],
@@ -128,6 +137,8 @@ PRIORITARY_PROPERTY_DEPENDENCIES = {
         "font-width",
         "font-style",
         "font-size-adjust",
+        "font-optical-sizing",
+        "font-variation-settings",
     ],
 }
 

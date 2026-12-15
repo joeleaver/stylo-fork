@@ -1012,8 +1012,16 @@ impl<'a> Cascade<'a> {
                 context.builder.color_scheme =
                     context.builder.get_inherited_ui().color_scheme_bits();
             },
-            MozDefaultAppearance | MathDepth | FontWeight | FontWidth | FontStyle
-            | FontSizeAdjust | ForcedColorAdjust | LineHeight => {},
+            MozDefaultAppearance
+            | MathDepth
+            | FontWeight
+            | FontWidth
+            | FontStyle
+            | FontSizeAdjust
+            | FontOpticalSizing
+            | FontVariationSettings
+            | ForcedColorAdjust
+            | LineHeight => {},
         }
     }
 
