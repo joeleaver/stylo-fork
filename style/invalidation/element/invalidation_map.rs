@@ -345,7 +345,8 @@ bitflags! {
         /// :empty. This only needs to be considered for DOM mutation, and for
         /// elements that do not have any children.
         const EMPTY = 1 << 0;
-        /// :nth and related selectors, without of.
+        /// :nth and related selectors, `:nth-child(... of S)` and
+        /// `:nth-last-child(... of S)` included.
         const NTH = 1 << 1;
         /// :first-child. This only needs to be considered for DOM mutation, and
         /// for elements that have no previous sibling.
@@ -1530,6 +1531,10 @@ fn on_simple_selector<C: Collector>(
             };
             Ok(ComponentVisitResult::Handled(kind))
         },
+        // An `of S` index moves when a sibling arrives, leaves, or enters or leaves `S`, as a
+        // plain index does, so it is filed under the same state. It is never an edge, whatever
+        // its An+B: `:nth-last-child(1 of .x)` is the last `.x`, which need not be the last child.
+        Component::NthOf(..) => Ok(ComponentVisitResult::Handled(TSStateForInvalidation::NTH)),
         Component::RelativeSelectorAnchor => unreachable!("Should not visit this far"),
         _ => Ok(ComponentVisitResult::IsIrrelevant),
     }

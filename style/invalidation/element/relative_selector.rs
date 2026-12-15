@@ -115,6 +115,19 @@ impl<'a, E: TElement> OptimizationContext<'a, E> {
                 if matches!(self.operation, DomMutationOperation::Append) {
                     return false;
                 }
+                // The next sibling is on the far side of a sibling combinator that follows
+                // this compound, so it cannot stand in for this element there: it cannot reach
+                // what this element did, and it may be the very element this one paired with.
+                // Given `:has(> .x + .y)` and children `[.x, .x.y]`, removing the first child
+                // takes the match away, yet `.x.y` matches `.x`.
+                if dependency.selector_offset > 0
+                    && dependency
+                        .selector
+                        .combinator_at_match_order(dependency.selector_offset - 1)
+                        .is_sibling()
+                {
+                    return false;
+                }
                 match self.sibling_traversal_map.next_sibling_for(&element) {
                     Some(s) => s,
                     None => return false,
