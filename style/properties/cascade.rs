@@ -1722,6 +1722,94 @@ impl<'a> Cascade<'a> {
         self.apply_one_prioritary_property(context, decls, cache, id, attribute_tracker);
     }
 
+    /// Applies the prioritary properties the first available font depends on, for a custom
+    /// property whose value uses a font-relative unit: `ex`, `ch`, `cap` and `ic` read that font's
+    /// metrics, at its weight, width, style, optical size and variation axes, so a registered
+    /// custom property on an element sees the element's own values, as an ordinary longhand does.
+    ///
+    /// font-size, and what it depends on (font-family among them), is applied first and
+    /// unconditionally: a custom property font-size references is in a cycle with this one, which
+    /// the traversal has already dealt with. Any other of these properties whose value references
+    /// a custom property or `attr()` that is not resolved yet (the one being resolved, say, in
+    /// `font-variation-settings: "opsz" calc(var(--x) / 1px)`) is left for after the custom
+    /// properties, so that it reads the resolved value; the unit reads that property's inherited
+    /// value meanwhile, which is what Chrome computes for such a property too.
+    fn ensure_first_available_font(
+        &mut self,
+        context: &mut computed::Context,
+        decls: &Declarations,
+        cache: &mut ShorthandsWithPropertyReferencesCache,
+        attribute_tracker: &mut AttributeTracker,
+    ) {
+        self.ensure_prioritary_property(
+            context,
+            decls,
+            cache,
+            attribute_tracker,
+            PrioritaryPropertyId::FontSize,
+        );
+        for id in PrioritaryPropertyId::first_available_font().iter() {
+            if self.ensured_prioritary.contains(id)
+                || !self.prioritary_references_resolved(context, decls, id)
+            {
+                continue;
+            }
+            self.ensure_prioritary_property(context, decls, cache, attribute_tracker, id);
+        }
+    }
+
+    /// Whether every custom property and `attr()` the declarations of `id` reference (fallbacks
+    /// included) has been resolved, so that applying `id` now gives its final value.
+    fn prioritary_references_resolved(
+        &self,
+        context: &computed::Context,
+        decls: &Declarations,
+        id: PrioritaryPropertyId,
+    ) -> bool {
+        let mut index = decls.prioritary_positions[id as usize].most_important;
+        if index == DeclarationIndex::MAX {
+            return true;
+        }
+        loop {
+            let decl = decls.longhand_declarations[index as usize];
+            if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
+                if !self.references_resolved(context, &v.value.variable_value.references) {
+                    return false;
+                }
+            }
+            index = decl.next_index;
+            if index == 0 {
+                return true;
+            }
+        }
+    }
+
+    fn references_resolved(&self, context: &computed::Context, references: &References) -> bool {
+        let functions = &context.builder.substitution_functions;
+        references.refs.iter().all(|r| {
+            let (value, registered) = match r.substitution_kind {
+                SubstitutionFunctionKind::Var => {
+                    let registration = self.stylist.get_custom_property_registration(&r.name);
+                    (
+                        functions.get_var(registration, &r.name),
+                        !registration.is_universal(),
+                    )
+                },
+                SubstitutionFunctionKind::Attr => (functions.get_attr(&r.name), false),
+                SubstitutionFunctionKind::Env => (None, false),
+            };
+            // A registered value is held as its specified tokens until it is computed, and an
+            // unregistered one until its references are substituted.
+            let pending = value
+                .and_then(|v| v.as_universal())
+                .is_some_and(|v| registered || v.has_references());
+            !pending
+                && r.fallback
+                    .as_ref()
+                    .map_or(true, |f| self.references_resolved(context, &f.references))
+        })
+    }
+
     /// Cascade a given custom property declaration.
     fn cascade_custom_property(
         &mut self,
@@ -2235,22 +2323,29 @@ fn substitute_all(
             }
         }
 
-        /// Applies a prioritary property (and its dependencies) while resolving custom properties.
-        ///
-        /// The in-progress map lives outside `computed_context` during traversal; we move it into
-        /// `computed_context.builder.substitution_functions` so the prioritary declaration's `var()`
-        /// references resolve against the custom properties resolved so far, then take it back out.
-        fn apply_prioritary_property(
+        /// Applies the prioritary properties a non-custom reference needs (and their
+        /// dependencies) while resolving custom properties, so their `var()` references resolve
+        /// against the custom properties resolved so far.
+        fn apply_non_custom_reference(
             &mut self,
-            id: PrioritaryPropertyId,
+            reference: SingleNonCustomReference,
             attr_tracker: &mut AttributeTracker,
         ) {
+            if reference == SingleNonCustomReference::FontUnits {
+                self.cascade.ensure_first_available_font(
+                    self.computed_context,
+                    self.decls,
+                    self.cache,
+                    attr_tracker,
+                );
+                return;
+            }
             self.cascade.ensure_prioritary_property(
                 self.computed_context,
                 self.decls,
                 self.cache,
                 attr_tracker,
-                id,
+                reference.to_prioritary_id(),
             );
         }
     }
@@ -2663,7 +2758,7 @@ fn substitute_all(
                 }
             },
             VarType::NonCustom(non_custom) => {
-                context.apply_prioritary_property(non_custom.to_prioritary_id(), attribute_tracker);
+                context.apply_non_custom_reference(non_custom, attribute_tracker);
             },
         }
         // All resolved, so return the signal value.
