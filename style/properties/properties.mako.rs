@@ -6,7 +6,7 @@
 
 <%namespace name="helpers" file="/helpers.mako.rs" />
 <% from itertools import groupby %>
-<% from data import PropertyRestrictions, to_camel_case, RULE_VALUES, SYSTEM_FONT_LONGHANDS, PRIORITARY_PROPERTIES, PRIORITARY_PROPERTY_DEPENDENCIES %>
+<% from data import PropertyRestrictions, to_camel_case, RULE_VALUES, SYSTEM_FONT_LONGHANDS, PRIORITARY_PROPERTIES, PRIORITARY_PROPERTY_DEPENDENCIES, FIRST_AVAILABLE_FONT_PROPERTIES %>
 
 use servo_arc::{Arc, UniqueArc};
 use std::{ops, ptr, fmt, mem};
@@ -677,6 +677,16 @@ impl PrioritaryPropertyId {
         % endfor
         ];
         &DEPENDENCIES[self as usize]
+    }
+
+    /// The prioritary properties the first available font depends on, which a font-relative unit
+    /// (`ex`, `ch`, `cap`, `ic`) reads.
+    #[inline]
+    pub fn first_available_font() -> &'static PrioritaryPropertyIdSet {
+        static FIRST_AVAILABLE_FONT: PrioritaryPropertyIdSet = ${prioritary_property_id_set(
+            lambda p: p.name in FIRST_AVAILABLE_FONT_PROPERTIES
+        )};
+        &FIRST_AVAILABLE_FONT
     }
 }
 

@@ -144,6 +144,27 @@ PRIORITARY_PROPERTY_DEPENDENCIES = {
 
 PRIORITARY_PROPERTIES = set(PRIORITARY_PROPERTY_DEPENDENCIES.keys())
 
+# The prioritary properties the first available font depends on. `ex`, `ch`, `cap` and `ic` read
+# that font's metrics, so a registered custom property whose value uses one of them applies these
+# before it is computed (`SingleNonCustomReference::FontUnits`), as an ordinary longhand sees them.
+# font-family is reached through font-size's dependencies; writing-mode and text-orientation pick
+# the vertical metrics `ch` and `ic` read in upright vertical text.
+FIRST_AVAILABLE_FONT_PROPERTIES = set(
+    [
+        "font-family",
+        "font-size",
+        "font-size-adjust",
+        "font-weight",
+        "font-width",
+        "font-style",
+        "font-optical-sizing",
+        "font-variation-settings",
+        "writing-mode",
+        "text-orientation",
+    ]
+)
+assert FIRST_AVAILABLE_FONT_PROPERTIES <= PRIORITARY_PROPERTIES
+
 VISITED_DEPENDENT_PROPERTIES = set(
     [
         "column-rule-color",
