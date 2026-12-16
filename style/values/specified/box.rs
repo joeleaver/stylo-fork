@@ -937,6 +937,20 @@ impl ScrollSnapType {
             strictness: ScrollSnapStrictness::None,
         }
     }
+
+    /// The axis this container snaps on (rinch-patch: read by rinch's
+    /// scroll snapping, which has no other way to see the value).
+    #[inline]
+    pub fn axis(&self) -> ScrollSnapAxis {
+        self.axis
+    }
+
+    /// How strictly it snaps: `none`, `proximity` or `mandatory`
+    /// (rinch-patch).
+    #[inline]
+    pub fn strictness(&self) -> ScrollSnapStrictness {
+        self.strictness
+    }
 }
 
 impl Parse for ScrollSnapType {
@@ -1030,6 +1044,19 @@ impl ScrollSnapAlign {
             block: ScrollSnapAlignKeyword::None,
             inline: ScrollSnapAlignKeyword::None,
         }
+    }
+
+    /// The alignment on the block axis, the first value (rinch-patch).
+    #[inline]
+    pub fn block(&self) -> ScrollSnapAlignKeyword {
+        self.block
+    }
+
+    /// The alignment on the inline axis, the second value, or the first
+    /// when only one is given (rinch-patch).
+    #[inline]
+    pub fn inline(&self) -> ScrollSnapAlignKeyword {
+        self.inline
     }
 }
 
