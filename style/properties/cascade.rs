@@ -2360,6 +2360,9 @@ fn substitute_all(
         /// font-size's cycle is with its own winner's references; another declaration, or
         /// another font property's, or line-height's, is not in it.
         font_size_pass: Option<&'d VariableValue>,
+        /// Each `NonCustom` node's cycle edges outside the font-size pass: the references of
+        /// these declaration values (`cycle_declarations`), found before anything is applied.
+        cycle_edges: NonCustomReferenceMap<SmallVec<[&'d VariableValue; 2]>>,
     }
 
     impl<'a, 'b: 'a, 'c, 'd> Context<'a, 'b, 'c, 'd> {
@@ -2583,6 +2586,27 @@ fn substitute_all(
         id: PrioritaryPropertyId,
         context: &Context<'a, 'b, 'c, 'd>,
     ) -> Option<&'d VariableValue> {
+        let mut value = None;
+        for_each_cascaded_declaration(id, context, |decl| {
+            value = match *decl {
+                PropertyDeclaration::WithVariables(ref v) => Some(&v.value.variable_value),
+                _ => None,
+            };
+            false
+        });
+        value
+    }
+
+    /// Calls `f` with each declaration of the prioritary property `id` that the cascade may
+    /// apply, from the most important, until it returns false: the ones it would not skip, the
+    /// revert keywords among them taken into account as `Cascade::apply_prioritary_declarations`
+    /// takes them (a keyword itself is not passed). Before any of them is applied, so
+    /// `Cascade::reverted` holds none for `id`.
+    fn for_each_cascaded_declaration<'a, 'b, 'c, 'd>(
+        id: PrioritaryPropertyId,
+        context: &Context<'a, 'b, 'c, 'd>,
+        mut f: impl FnMut(&'d PropertyDeclaration) -> bool,
+    ) {
         let decls = context.decls;
         let longhand_id = id.to_longhand();
         let mut reverted: Option<(CascadePriority, RevertKind)> = None;
@@ -2613,12 +2637,56 @@ fn substitute_all(
                 reverted = Some((decl.priority, revert_kind));
                 continue;
             }
-            return match *decl.decl {
-                PropertyDeclaration::WithVariables(ref v) => Some(&v.value.variable_value),
-                _ => None,
-            };
+            if !f(decl.decl) {
+                return;
+            }
         }
-        None
+    }
+
+    /// The declaration values whose references are the `non_custom` node's cycle edges: those of
+    /// the property the node is for (font-size for `FontUnits`, line-height for `LhUnits`,
+    /// color-scheme for `ColorScheme`) that `maybe_note_non_custom_dependency` recorded and that
+    /// may be the one the cascade applies. That is the winning declaration (as Chrome, which
+    /// takes the cascaded value's references), and, while the one before may substitute a revert
+    /// keyword, the next. Only a substitution function with a fallback (`var(--a, revert)`) or
+    /// an `attr()` (whose value may be the keyword) substitutes one: a custom property's
+    /// computed value is never a CSS-wide keyword.
+    ///
+    /// So an overridden `font-size: var(--y)` puts `--y` in no cycle beside `font-size: 40px`,
+    /// and `--y: 1em; line-height: var(--y)` is in none either: line-height's declarations are
+    /// recorded for the `FontUnits` node too, but font-size does not depend on line-height
+    /// (`--y: 1lh` is a cycle through the `LhUnits` node, which links to `FontUnits`). Chrome 159
+    /// gives `--y` the element's own `1em` in both.
+    fn cycle_declarations<'a, 'b, 'c, 'd>(
+        non_custom: SingleNonCustomReference,
+        references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
+        context: &Context<'a, 'b, 'c, 'd>,
+    ) -> SmallVec<[&'d VariableValue; 2]> {
+        let mut values = SmallVec::new();
+        let Some(recorded) = references_from_non_custom_properties[non_custom].as_ref() else {
+            return values;
+        };
+        let id = match non_custom {
+            SingleNonCustomReference::FontUnits => PrioritaryPropertyId::FontSize,
+            SingleNonCustomReference::LhUnits => PrioritaryPropertyId::LineHeight,
+            SingleNonCustomReference::ColorScheme => PrioritaryPropertyId::ColorScheme,
+        };
+        for_each_cascaded_declaration(id, context, |decl| {
+            let PropertyDeclaration::WithVariables(ref v) = *decl else {
+                return false;
+            };
+            let value = &v.value.variable_value;
+            if recorded
+                .iter()
+                .any(|r| std::ptr::eq(&r.variable_value, value))
+            {
+                values.push(value);
+            }
+            value.references.refs.iter().any(|r| {
+                r.fallback.is_some() || r.substitution_kind == SubstitutionFunctionKind::Attr
+            })
+        });
+        values
     }
 
     /// What [`may_reach`] gathers while walking the substitution graph.
@@ -3336,15 +3404,19 @@ fn substitute_all(
                     attribute_tracker,
                 );
             }
-            let entry = &references_from_non_custom_properties[non_custom];
             // In the font-size pass, the `FontUnits` node's edges are font-size's winning
-            // declaration's references, and the `LhUnits` node has only its link to it.
+            // declaration's references, and the `LhUnits` node has only its link to it. Outside
+            // it, each node's edges are its property's cycle declarations (`cycle_declarations`).
             let values: SmallVec<[&VariableValue; 2]> = match font_size_pass {
                 Some(value) if non_custom == SingleNonCustomReference::FontUnits => {
                     smallvec::smallvec![value]
                 },
                 Some(_) => SmallVec::new(),
-                None => entry.iter().flatten().map(|v| &v.variable_value).collect(),
+                None => context.cycle_edges[non_custom]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect(),
             };
             for value in values {
                 // Traverse the non-custom property's declaration value(s), creating edges to
@@ -3457,7 +3529,16 @@ fn substitute_all(
         cache: &mut *shorthand_cache,
         in_font_property_chain: false,
         font_size_pass: None,
+        cycle_edges: NonCustomReferenceMap::default(),
     };
+    for non_custom in [
+        SingleNonCustomReference::FontUnits,
+        SingleNonCustomReference::LhUnits,
+        SingleNonCustomReference::ColorScheme,
+    ] {
+        let edges = cycle_declarations(non_custom, references_from_non_custom_properties, &context);
+        context.cycle_edges[non_custom] = Some(edges);
+    }
     resolve_font_property_chains(
         references_from_non_custom_properties,
         &mut context,
