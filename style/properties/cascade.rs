@@ -815,6 +815,11 @@ pub(crate) struct Cascade<'a> {
     references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
     /// Set of prioritary properties that have already been applied.
     ensured_prioritary: PrioritaryPropertyIdSet,
+    /// Prioritary properties the first available font depends on that are left for after the
+    /// custom properties, as one they reference is not resolved yet
+    /// (`ensure_first_available_font`). While custom properties are resolved, line-height,
+    /// which depends on them, is applied without them (at their inherited values).
+    postponed_prioritary: PrioritaryPropertyIdSet,
 }
 
 impl<'a> Cascade<'a> {
@@ -833,6 +838,7 @@ impl<'a> Cascade<'a> {
             declarations_to_apply_unless_overridden: Default::default(),
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
+            postponed_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
         }
     }
@@ -850,6 +856,7 @@ impl<'a> Cascade<'a> {
             declarations_to_apply_unless_overridden: Default::default(),
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
+            postponed_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
         }
     }
@@ -1734,7 +1741,9 @@ impl<'a> Cascade<'a> {
                 attribute_tracker,
             );
         }
-        // Apply any prioritary property that wasn't applied while resolving custom properties.
+        // Apply any prioritary property that wasn't applied while resolving custom properties,
+        // the postponed ones among them.
+        self.postponed_prioritary = PrioritaryPropertyIdSet::default();
         if decls.has_prioritary_properties {
             for id in PrioritaryPropertyId::each() {
                 self.ensure_prioritary_property(
@@ -1765,6 +1774,9 @@ impl<'a> Cascade<'a> {
         let deps = id.dependencies();
         if !self.ensured_prioritary.contains_all(deps) {
             for dep in deps.iter() {
+                if self.postponed_prioritary.contains(dep) {
+                    continue;
+                }
                 self.ensure_prioritary_property(context, decls, cache, attribute_tracker, dep);
             }
         }
@@ -1807,7 +1819,7 @@ impl<'a> Cascade<'a> {
             for dep in id.dependencies().iter() {
                 self.ensure_prioritary_property(context, decls, cache, attribute_tracker, dep);
             }
-            if !self.apply_prioritary_declarations(
+            if self.apply_prioritary_declarations(
                 context,
                 decls,
                 cache,
@@ -1815,7 +1827,10 @@ impl<'a> Cascade<'a> {
                 attribute_tracker,
                 /* postpone_pending = */ true,
             ) {
+                self.postponed_prioritary.remove(id);
+            } else {
                 self.ensured_prioritary.remove(id);
+                self.postponed_prioritary.insert(id);
             }
         }
     }
@@ -2377,37 +2392,59 @@ fn substitute_all(
                 },
             }
         }
+    }
 
-        /// Applies the prioritary properties a non-custom reference needs (and their
-        /// dependencies) while resolving custom properties, so their `var()` references resolve
-        /// against the custom properties resolved so far.
-        fn apply_non_custom_reference(
-            &mut self,
-            reference: SingleNonCustomReference,
-            attr_tracker: &mut AttributeTracker,
-        ) {
-            if reference == SingleNonCustomReference::FontUnits {
-                self.cascade.ensure_first_available_font(
-                    self.computed_context,
-                    self.decls,
-                    self.cache,
-                    attr_tracker,
+    /// Applies the prioritary properties a non-custom reference needs (and their dependencies)
+    /// while resolving custom properties, so their `var()` references resolve against the custom
+    /// properties resolved so far.
+    fn apply_non_custom_reference<'a, 'b, 'c, 'd>(
+        reference: SingleNonCustomReference,
+        references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
+        context: &mut Context<'a, 'b, 'c, 'd>,
+        attribute_tracker: &mut AttributeTracker,
+    ) {
+        match reference {
+            SingleNonCustomReference::FontUnits => {
+                context.cascade.ensure_first_available_font(
+                    context.computed_context,
+                    context.decls,
+                    context.cache,
+                    attribute_tracker,
                 );
-                return;
-            }
-            self.cascade.ensure_prioritary_property(
-                self.computed_context,
-                self.decls,
-                self.cache,
-                attr_tracker,
-                reference.to_prioritary_id(),
-            );
+            },
+            SingleNonCustomReference::LhUnits => {
+                // Its edge to `FontUnits` has applied those properties already, but for the
+                // postponed ones, which line-height depends on as well: it is computed with them
+                // at their inherited values, unless it is in a cycle with one of them.
+                if !line_height_waits(
+                    references_from_non_custom_properties,
+                    context,
+                    attribute_tracker,
+                ) {
+                    context.cascade.ensure_prioritary_property(
+                        context.computed_context,
+                        context.decls,
+                        context.cache,
+                        attribute_tracker,
+                        PrioritaryPropertyId::LineHeight,
+                    );
+                }
+            },
+            SingleNonCustomReference::ColorScheme => {
+                context.cascade.ensure_prioritary_property(
+                    context.computed_context,
+                    context.decls,
+                    context.cache,
+                    attribute_tracker,
+                    PrioritaryPropertyId::ColorScheme,
+                );
+            },
         }
     }
 
-    /// What [`may_reach_font_units`] gathers while walking the substitution graph.
+    /// What [`may_reach`] gathers while walking the substitution graph.
     #[derive(Default)]
-    struct FontUnitsReach {
+    struct Reach {
         /// The custom properties and `attr()`s already walked.
         vars: PrecomputedHashSet<Name>,
         attrs: PrecomputedHashSet<Name>,
@@ -2422,27 +2459,30 @@ fn substitute_all(
     }
 
     /// Whether the traversal, resolving the references in `refs` (a declaration of one of the
-    /// properties the first available font depends on), may reach the `FontUnits` node: a
-    /// registered custom property in a font-relative or line-height unit, directly or through
-    /// other custom properties, `attr()`s, or color-scheme's declarations.
+    /// properties the first available font depends on), may reach the `target` node, `FontUnits`
+    /// or `LhUnits`: a registered custom property in a unit that leads there, directly or through
+    /// other custom properties, `attr()`s, or color-scheme's declarations. `LhUnits` has an edge
+    /// to `FontUnits`, so a line-height unit leads to either; a font-relative one only to
+    /// `FontUnits`.
     ///
     /// The answer may be yes where the traversal would not get there, never the reverse: it
     /// follows a fallback wherever the traversal might (when the primary is absent, or not
     /// resolved yet), and it counts every value's units together instead of each registered
-    /// value's own. A yes only leaves the property's declaration to be resolved in the traversal's
-    /// own order, as before.
-    fn may_reach_font_units<'a, 'b, 'c, 'd>(
+    /// value's own. The declaration's own units are not counted: the traversal makes no edge
+    /// for them.
+    fn may_reach<'a, 'b, 'c, 'd>(
+        target: SingleNonCustomReference,
         refs: &References,
-        in_attr: bool,
         url_data: &UrlExtraData,
         references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
         context: &mut Context<'a, 'b, 'c, 'd>,
         attribute_tracker: &mut AttributeTracker,
     ) -> bool {
-        let mut reach = FontUnitsReach::default();
-        walk_for_font_units(
+        let mut reach = Reach::default();
+        walk_references(
             refs,
-            in_attr,
+            false,
+            false,
             url_data,
             context,
             attribute_tracker,
@@ -2453,15 +2493,16 @@ fn substitute_all(
             if !reach.registered {
                 return false;
             }
-            let mut font_units = false;
+            let mut reached = false;
             let mut color_scheme = false;
             reach.flags.for_each_non_custom(is_root, |r| match r {
-                SingleNonCustomReference::FontUnits | SingleNonCustomReference::LhUnits => {
-                    font_units = true
+                SingleNonCustomReference::LhUnits => reached = true,
+                SingleNonCustomReference::FontUnits => {
+                    reached |= target == SingleNonCustomReference::FontUnits
                 },
                 SingleNonCustomReference::ColorScheme => color_scheme = true,
             });
-            if font_units {
+            if reached {
                 return true;
             }
             if !color_scheme || reach.color_scheme {
@@ -2474,8 +2515,9 @@ fn substitute_all(
             {
                 for value in values {
                     let value = &value.variable_value;
-                    walk_for_font_units(
+                    walk_references(
                         &value.references,
+                        false,
                         false,
                         &value.url_data,
                         context,
@@ -2487,17 +2529,23 @@ fn substitute_all(
         }
     }
 
-    /// Walks the references in `refs` for [`may_reach_font_units`], as the traversal would
-    /// (`visit_value_references`), into `reach`.
-    fn walk_for_font_units<'a, 'b, 'c, 'd>(
+    /// Walks the references in `refs` for [`may_reach`], as the traversal would
+    /// (`visit_value_references`), into `reach`. `in_value` says whether `refs` are those of a
+    /// custom property or `attr()` value, whose units count, and `in_attr` whether of an `attr()`
+    /// value, whose untyped `attr()`s chain. The map is only read: an `attr()` the traversal has
+    /// not read yet is read here without being stored.
+    fn walk_references<'a, 'b, 'c, 'd>(
         refs: &References,
+        in_value: bool,
         in_attr: bool,
         url_data: &UrlExtraData,
         context: &mut Context<'a, 'b, 'c, 'd>,
         attribute_tracker: &mut AttributeTracker,
-        reach: &mut FontUnitsReach,
+        reach: &mut Reach,
     ) {
-        reach.flags |= refs.flags;
+        if in_value {
+            reach.flags |= refs.flags;
+        }
         for next in &refs.refs {
             // The value the reference reads, if it holds references or is registered and not
             // computed yet, and whether its fallback may be used.
@@ -2507,17 +2555,20 @@ fn substitute_all(
                     if !(next.is_attr_with_type() || in_attr) {
                         continue;
                     }
-                    if context.map().get_attr(&next.name).is_none() {
-                        if let Ok(val) = get_attr_value_for_cycle_resolution(
-                            &next.name,
-                            &next.attribute_data,
-                            url_data,
-                            attribute_tracker,
-                        ) {
-                            context.map_mut().insert_attr(&next.name, val);
-                        }
-                    }
-                    match context.map().get_attr(&next.name) {
+                    let read;
+                    let attr = match context.map().get_attr(&next.name) {
+                        Some(v) => Some(v),
+                        None => {
+                            read = get_attr_value_for_cycle_resolution(
+                                &next.name,
+                                &next.attribute_data,
+                                url_data,
+                                attribute_tracker,
+                            );
+                            read.as_ref().ok()
+                        },
+                    };
+                    match attr {
                         None => (None, true),
                         Some(v) => match v.as_universal() {
                             None => (None, false),
@@ -2552,10 +2603,11 @@ fn substitute_all(
                     }
                 },
             };
-            if let Some((value, in_attr)) = value {
-                walk_for_font_units(
+            if let Some((value, value_is_attr)) = value {
+                walk_references(
                     &value.references,
-                    in_attr,
+                    true,
+                    value_is_attr,
                     &value.url_data,
                     context,
                     attribute_tracker,
@@ -2564,8 +2616,9 @@ fn substitute_all(
             }
             if follow_fallback {
                 if let Some(ref fallback) = next.fallback {
-                    walk_for_font_units(
+                    walk_references(
                         &fallback.references,
+                        in_value,
                         in_attr,
                         url_data,
                         context,
@@ -2575,6 +2628,47 @@ fn substitute_all(
                 }
             }
         }
+    }
+
+    /// Whether a property the first available font depends on that is postponed
+    /// (`Cascade::postponed_prioritary`) has a declaration that may lead to the `LhUnits` node: a
+    /// line-height unit is then in a cycle with line-height itself, through that property (as
+    /// in `--y: 2lh; font-weight: calc(var(--y) / 1px * 20)`), so line-height is left for after
+    /// the custom properties too, and the unit reads the inherited line-height. Chrome reads it so.
+    fn line_height_waits<'a, 'b, 'c, 'd>(
+        references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
+        context: &mut Context<'a, 'b, 'c, 'd>,
+        attribute_tracker: &mut AttributeTracker,
+    ) -> bool {
+        let decls = context.decls;
+        let postponed = context.cascade.postponed_prioritary.clone();
+        for id in postponed.iter() {
+            let mut decl_index = decls.prioritary_positions[id as usize].most_important;
+            if decl_index == DeclarationIndex::MAX {
+                continue;
+            }
+            loop {
+                let decl = decls.longhand_declarations[decl_index as usize];
+                if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
+                    let value = &v.value.variable_value;
+                    if may_reach(
+                        SingleNonCustomReference::LhUnits,
+                        &value.references,
+                        &value.url_data,
+                        references_from_non_custom_properties,
+                        context,
+                        attribute_tracker,
+                    ) {
+                        return true;
+                    }
+                }
+                decl_index = decl.next_index;
+                if decl_index == 0 {
+                    break;
+                }
+            }
+        }
+        false
     }
 
     /// Creates the `FontUnits` node's edges to the custom properties and `attr()`s that the
@@ -2611,9 +2705,9 @@ fn substitute_all(
                 let decl = decls.longhand_declarations[decl_index as usize];
                 if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
                     let value = &v.value.variable_value;
-                    if !may_reach_font_units(
+                    if !may_reach(
+                        SingleNonCustomReference::FontUnits,
                         &value.references,
-                        false,
                         &value.url_data,
                         references_from_non_custom_properties,
                         context,
@@ -3060,7 +3154,12 @@ fn substitute_all(
                 }
             },
             VarType::NonCustom(non_custom) => {
-                context.apply_non_custom_reference(non_custom, attribute_tracker);
+                apply_non_custom_reference(
+                    non_custom,
+                    references_from_non_custom_properties,
+                    context,
+                    attribute_tracker,
+                );
             },
         }
         // All resolved, so return the signal value.
