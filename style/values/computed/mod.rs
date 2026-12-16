@@ -429,7 +429,7 @@ impl<'a> Context<'a> {
         &self,
         base_size: FontBaseSize,
         orientation: FontMetricsOrientation,
-        mut flags: QueryFontMetricsFlags,
+        flags: QueryFontMetricsFlags,
     ) -> FontMetrics {
         if self.for_non_inherited_property {
             self.rule_cache_conditions.borrow_mut().set_uncacheable();
@@ -448,7 +448,18 @@ impl<'a> Context<'a> {
                 (*style.inherited_writing_mode(), style.get_parent_font())
             },
         };
+        self.query_metrics_of(font, size, wm, orientation, flags)
+    }
 
+    /// The device's metrics of `font` at `size`, in writing mode `wm`.
+    fn query_metrics_of(
+        &self,
+        font: &crate::properties::style_structs::Font,
+        size: Length,
+        wm: crate::logical_geometry::WritingMode,
+        orientation: FontMetricsOrientation,
+        mut flags: QueryFontMetricsFlags,
+    ) -> FontMetrics {
         let vertical = match orientation {
             FontMetricsOrientation::MatchContextPreferHorizontal => {
                 wm.is_vertical() && wm.is_upright()
@@ -461,6 +472,33 @@ impl<'a> Context<'a> {
         }
         self.device()
             .query_font_metrics(vertical, font, size, flags, /* track_changes = */ true)
+    }
+
+    /// Queries the current style's font metrics as `font-size-adjust: none` leaves them: the
+    /// first available font's own, which `font-size-adjust: from-font` reads its factor from.
+    /// While the property is being computed the style still holds the inherited
+    /// `font-size-adjust`, and a provider that applies it (rinch's, which reads the face at the
+    /// size the adjustment gives) would hand an adjusted ancestor's factor back (rinch#3701).
+    #[cfg(feature = "servo")]
+    pub fn query_unadjusted_font_metrics(
+        &self,
+        orientation: FontMetricsOrientation,
+        flags: QueryFontMetricsFlags,
+    ) -> FontMetrics {
+        use crate::values::computed::font::FontSizeAdjust;
+        let font = self.style().get_font();
+        if matches!(font.font_size_adjust, FontSizeAdjust::None) {
+            return self.query_font_metrics(FontBaseSize::CurrentStyle, orientation, flags);
+        }
+        if self.for_non_inherited_property {
+            self.rule_cache_conditions.borrow_mut().set_uncacheable();
+        }
+        self.builder
+            .add_flags(ComputedValueFlags::DEPENDS_ON_SELF_FONT_METRICS);
+        let mut own = font.clone();
+        own.font_size_adjust = FontSizeAdjust::None;
+        let size = own.font_size.used_size();
+        self.query_metrics_of(&own, size, self.style().writing_mode, orientation, flags)
     }
 
     /// The current viewport size, used to resolve viewport units.
