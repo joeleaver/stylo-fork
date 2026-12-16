@@ -1917,6 +1917,14 @@ spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/-moz-user-
 enabled_in = "chrome"
 affects = ""
 
+[-webkit-user-modify]
+struct = "inherited_ui"
+engine = "servo"
+spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/user-modify)"
+animation_type = "discrete"
+affects = ""
+keyword = { values = ["read-only", "read-write", "read-write-plaintext-only"] }
+
 [-moz-theme]
 type = "MozTheme"
 initial = "specified::MozTheme::Auto"
