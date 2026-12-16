@@ -2468,8 +2468,9 @@ fn substitute_all(
     /// properties the first available font depends on), may reach the `target` node, `FontUnits`
     /// or `LhUnits`: a registered custom property in a unit that leads there, directly or through
     /// other custom properties, `attr()`s, or color-scheme's declarations. `LhUnits` has an edge
-    /// to `FontUnits`, so a line-height unit leads to either; a font-relative one only to
-    /// `FontUnits`.
+    /// to `FontUnits`, so a line-height unit leads to either; a font-relative one leads to
+    /// `FontUnits`, and to `LhUnits` only while `FontUnits` is unfinished (then in a component
+    /// with `LhUnits`, as in a font-size cycle through it).
     ///
     /// The answer may be yes where the traversal would not get there, never the reverse: it
     /// follows a fallback wherever the traversal might (when the primary is absent, or not
@@ -2484,6 +2485,12 @@ fn substitute_all(
         context: &mut Context<'a, 'b, 'c, 'd>,
         attribute_tracker: &mut AttributeTracker,
     ) -> bool {
+        // `LhUnits` has an edge to `FontUnits`, so a path to `FontUnits` leads to it too while
+        // that node is on the stack (unfinished: it is then in `LhUnits`' component). Once it is
+        // finished, a path ending there goes no further.
+        let font_units_reaches = target == SingleNonCustomReference::FontUnits
+            || context.non_custom_index_map[SingleNonCustomReference::FontUnits]
+                .map_or(false, |i| context.var_info[i].var.is_some());
         let mut reach = Reach::default();
         walk_references(
             refs,
@@ -2503,9 +2510,7 @@ fn substitute_all(
             let mut color_scheme = false;
             reach.flags.for_each_non_custom(is_root, |r| match r {
                 SingleNonCustomReference::LhUnits => reached = true,
-                SingleNonCustomReference::FontUnits => {
-                    reached |= target == SingleNonCustomReference::FontUnits
-                },
+                SingleNonCustomReference::FontUnits => reached |= font_units_reaches,
                 SingleNonCustomReference::ColorScheme => color_scheme = true,
             });
             if reached {
@@ -2692,7 +2697,9 @@ fn substitute_all(
     /// left to the traversal's own order, so a property whose value depends on the custom property
     /// being computed is postponed past it rather than making it invalid. A reference that cannot
     /// lead back here cannot reach any variable on the stack (each of those reaches this node), so
-    /// it is fully resolved by the time its edge is visited and leaves `lowlink` unchanged.
+    /// it is fully resolved by the time its edge is visited and leaves `lowlink` unchanged. For
+    /// `LhUnits`, a path through the `FontUnits` node counts as leading back while that node is
+    /// on the stack (`may_reach`).
     fn visit_font_property_references<'a, 'b, 'c, 'd>(
         target: SingleNonCustomReference,
         var: &VarType,
@@ -2704,7 +2711,9 @@ fn substitute_all(
         attribute_tracker: &mut AttributeTracker,
     ) {
         let ids = match target {
-            SingleNonCustomReference::FontUnits => {
+            // For `LhUnits`, the `FontUnits` node is visited by now, and the properties still not
+            // applied are the ones it postponed, or all of them when it was in a cycle.
+            SingleNonCustomReference::FontUnits | SingleNonCustomReference::LhUnits => {
                 let mut ids = PrioritaryPropertyId::first_available_font().clone();
                 ids.remove(PrioritaryPropertyId::FontSize);
                 for id in context.cascade.ensured_prioritary.iter() {
@@ -2712,7 +2721,6 @@ fn substitute_all(
                 }
                 ids
             },
-            SingleNonCustomReference::LhUnits => context.cascade.postponed_prioritary.clone(),
             SingleNonCustomReference::ColorScheme => return,
         };
         let decls = context.decls;
