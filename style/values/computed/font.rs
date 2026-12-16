@@ -927,12 +927,20 @@ impl ToComputedValue for specified::FontSizeAdjust {
         match self {
             Self::None => FontSizeAdjust::None,
             Self::ExHeight(val) => {
+                // A face with no x-height (rinch's provider answers none only for an `x` glyph
+                // with no ink; a face with no `x` reads its ascent) takes the aspect Chrome 159
+                // sizes its text at, 1, so that `from-font` leaves the size alone, though its
+                // `ex` unit is half an em (rinch#3717).
+                #[cfg(feature = "servo")]
+                let fallback = 1.0;
+                #[cfg(feature = "gecko")]
+                let fallback = 0.5;
                 resolve!(
                     ExHeight,
                     val,
                     false,
                     x_height,
-                    0.5,
+                    fallback,
                     QueryFontMetricsFlags::empty()
                 )
             },
