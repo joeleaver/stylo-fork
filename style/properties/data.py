@@ -993,6 +993,13 @@ class PropertiesData(object):
                 args['initial_value'] = args.pop('initial', None)
                 self.declare_longhand(style_struct, name, **args)
 
+        # A property this engine implements is not an unknown one: the servo
+        # build implements `-webkit-user-modify`, which Gecko only counts.
+        self.counted_unknown_properties = [
+            p for p in self.counted_unknown_properties
+            if p.name not in self.longhands_by_name
+        ]
+
         for group, props in self.logical_groups.items():
             logical_count = sum(1 for p in props if p.logical)
             if logical_count * 2 != len(props):
