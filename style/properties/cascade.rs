@@ -2413,9 +2413,15 @@ fn substitute_all(
                 );
             },
             SingleNonCustomReference::LhUnits => {
-                // Its edge to `FontUnits` has applied those properties already, but for the
-                // postponed ones, which line-height depends on as well: it is computed with them
+                // The properties `FontUnits` postponed whose references are resolved now (the
+                // node's edges) are applied first. Line-height is computed without the others,
                 // at their inherited values, unless it is in a cycle with one of them.
+                context.cascade.ensure_first_available_font(
+                    context.computed_context,
+                    context.decls,
+                    context.cache,
+                    attribute_tracker,
+                );
                 if !line_height_waits(
                     references_from_non_custom_properties,
                     context,
@@ -2671,17 +2677,24 @@ fn substitute_all(
         false
     }
 
-    /// Creates the `FontUnits` node's edges to the custom properties and `attr()`s that the
-    /// declarations of the other properties the first available font depends on reference, so
-    /// that they are resolved before the node is applied (`ensure_first_available_font`), whatever
-    /// order the custom properties are visited in.
+    /// Creates the `target` node's edges to the custom properties and `attr()`s that the
+    /// declarations of the properties the first available font depends on reference, so that they
+    /// are resolved before the node is applied, whatever order the custom properties are visited
+    /// in. For `FontUnits`, the properties not applied yet but font-size (whose references are
+    /// edges already), applied by `ensure_first_available_font`; for `LhUnits`, the ones that
+    /// function postponed (`Cascade::postponed_prioritary`), which line-height depends on as well:
+    /// their references could lead back to `FontUnits`, but resolved now, the properties are
+    /// applied before line-height is, as in `--x: 10ex; --y: 1lh; font-weight:
+    /// calc(var(--x) / 1px * 8); line-height: 2ch`, where Chrome reads `--y` with the final
+    /// weight.
     ///
     /// These are not cycle edges: a reference that may lead back to this node gets none, and is
     /// left to the traversal's own order, so a property whose value depends on the custom property
     /// being computed is postponed past it rather than making it invalid. A reference that cannot
     /// lead back here cannot reach any variable on the stack (each of those reaches this node), so
     /// it is fully resolved by the time its edge is visited and leaves `lowlink` unchanged.
-    fn visit_first_available_font_references<'a, 'b, 'c, 'd>(
+    fn visit_font_property_references<'a, 'b, 'c, 'd>(
+        target: SingleNonCustomReference,
         var: &VarType,
         index: usize,
         references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
@@ -2690,13 +2703,20 @@ fn substitute_all(
         self_ref: &mut bool,
         attribute_tracker: &mut AttributeTracker,
     ) {
+        let ids = match target {
+            SingleNonCustomReference::FontUnits => {
+                let mut ids = PrioritaryPropertyId::first_available_font().clone();
+                ids.remove(PrioritaryPropertyId::FontSize);
+                for id in context.cascade.ensured_prioritary.iter() {
+                    ids.remove(id);
+                }
+                ids
+            },
+            SingleNonCustomReference::LhUnits => context.cascade.postponed_prioritary.clone(),
+            SingleNonCustomReference::ColorScheme => return,
+        };
         let decls = context.decls;
-        for id in PrioritaryPropertyId::first_available_font().iter() {
-            if matches!(id, PrioritaryPropertyId::FontSize)
-                || context.cascade.ensured_prioritary.contains(id)
-            {
-                continue;
-            }
+        for id in ids.iter() {
             let mut decl_index = decls.prioritary_positions[id as usize].most_important;
             if decl_index == DeclarationIndex::MAX {
                 continue;
@@ -2706,7 +2726,7 @@ fn substitute_all(
                 if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
                     let value = &v.value.variable_value;
                     if !may_reach(
-                        SingleNonCustomReference::FontUnits,
+                        target,
                         &value.references,
                         &value.url_data,
                         references_from_non_custom_properties,
@@ -3054,8 +3074,9 @@ fn substitute_all(
                     attribute_tracker,
                 );
             }
-            if non_custom == SingleNonCustomReference::FontUnits {
-                visit_first_available_font_references(
+            if non_custom != SingleNonCustomReference::ColorScheme {
+                visit_font_property_references(
+                    non_custom,
                     &var,
                     index,
                     references_from_non_custom_properties,
