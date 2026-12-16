@@ -943,7 +943,11 @@ impl<'a> Cascade<'a> {
             if postpone_pending {
                 if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
                     if !self.skips_longhand_declaration(context, longhand_id, decl.priority)
-                        && !self.references_resolved(context, &v.value.variable_value.references)
+                        && !self.references_resolved(
+                            context,
+                            &v.value.variable_value.references,
+                            &v.value.variable_value.url_data,
+                        )
                     {
                         return false;
                     }
@@ -1816,7 +1820,15 @@ impl<'a> Cascade<'a> {
         }
     }
 
-    fn references_resolved(&self, context: &computed::Context, references: &References) -> bool {
+    /// Whether every custom property and `attr()` that substituting `references` reads has been
+    /// resolved: each one's value, and the fallback where it is used (the value is absent, or the
+    /// environment variable missing), as the traversal follows them.
+    fn references_resolved(
+        &self,
+        context: &computed::Context,
+        references: &References,
+        url_data: &UrlExtraData,
+    ) -> bool {
         let functions = &context.builder.substitution_functions;
         references.refs.iter().all(|r| {
             let (value, registered) = match r.substitution_kind {
@@ -1828,17 +1840,28 @@ impl<'a> Cascade<'a> {
                     )
                 },
                 SubstitutionFunctionKind::Attr => (functions.get_attr(&r.name), false),
-                SubstitutionFunctionKind::Env => (None, false),
+                SubstitutionFunctionKind::Env => {
+                    let device = self.stylist.device();
+                    if device
+                        .environment()
+                        .get(&r.name, device, url_data)
+                        .is_some()
+                    {
+                        return true;
+                    }
+                    (None, false)
+                },
             };
-            // A registered value is held as its specified tokens until it is computed, and an
-            // unregistered one until its references are substituted.
-            let pending = value
-                .and_then(|v| v.as_universal())
-                .is_some_and(|v| registered || v.has_references());
-            !pending
-                && r.fallback
-                    .as_ref()
-                    .map_or(true, |f| self.references_resolved(context, &f.references))
+            match value {
+                // A registered value is held as its specified tokens until it is computed, and an
+                // unregistered one until its references are substituted.
+                Some(v) => !v
+                    .as_universal()
+                    .is_some_and(|v| registered || v.has_references()),
+                None => r.fallback.as_ref().map_or(true, |f| {
+                    self.references_resolved(context, &f.references, url_data)
+                }),
+            }
         })
     }
 
