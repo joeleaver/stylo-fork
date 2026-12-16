@@ -2648,9 +2648,9 @@ fn substitute_all(
     /// color-scheme for `ColorScheme`) that `maybe_note_non_custom_dependency` recorded and that
     /// may be the one the cascade applies. That is the winning declaration (as Chrome, which
     /// takes the cascaded value's references), and, while the one before may substitute a revert
-    /// keyword, the next. Only a substitution function with a fallback (`var(--a, revert)`) or
-    /// an `attr()` (whose value may be the keyword) substitutes one: a custom property's
-    /// computed value is never a CSS-wide keyword.
+    /// keyword, the next (`SubstitutionFunctionReference::may_substitute_revert`: a fallback
+    /// that spells one, `var(--a, revert)`, or an `attr()`; `font-size: var(--z, 40px)` wins
+    /// alone).
     ///
     /// So an overridden `font-size: var(--y)` puts `--y` in no cycle beside `font-size: 40px`,
     /// and `--y: 1em; line-height: var(--y)` is in none either: line-height's declarations are
@@ -2682,9 +2682,11 @@ fn substitute_all(
             {
                 values.push(value);
             }
-            value.references.refs.iter().any(|r| {
-                r.fallback.is_some() || r.substitution_kind == SubstitutionFunctionKind::Attr
-            })
+            value
+                .references
+                .refs
+                .iter()
+                .any(|r| r.may_substitute_revert(&value.css))
         });
         values
     }
