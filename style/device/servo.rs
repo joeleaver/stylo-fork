@@ -51,6 +51,16 @@ pub trait FontMetricsProvider: Debug + Sync {
     ) -> FontMetrics;
     /// Gets the base size given a generic font family.
     fn base_size_for_generic(&self, generic: GenericFontFamily) -> Length;
+    /// The used value of `line-height: normal` for the given font at the given base size: what
+    /// the embedder lays a line of it out at, from its first available font's metrics (ascent,
+    /// descent and line gap, in most). The `lh` and `rlh` units read it against `normal`
+    /// ([`Device::calc_line_height`]), as Gecko's device does through its own font metrics.
+    fn query_normal_line_height(
+        &self,
+        vertical: bool,
+        font: &Font,
+        base_size: CSSPixelLength,
+    ) -> CSSPixelLength;
 }
 
 #[derive(Debug, MallocSizeOf)]
@@ -129,15 +139,24 @@ impl Device {
     /// Returns the computed line-height for the font in a given computed values instance.
     ///
     /// If you pass down an element, then the used line-height is returned.
+    ///
+    /// `normal` is the [`FontMetricsProvider`]'s answer for the font at its used size, so it
+    /// depends on font metrics: like a metrics query, it marks them used.
     pub fn calc_line_height(
         &self,
         font: &crate::properties::style_structs::Font,
-        _writing_mode: WritingMode,
+        writing_mode: WritingMode,
         _element: Option<()>,
     ) -> NonNegativeLength {
         (match font.line_height {
-            // TODO: compute `normal` from the font metrics
-            LineHeight::Normal => CSSPixelLength::new(0.),
+            LineHeight::Normal => {
+                self.used_font_metrics.store(true, Ordering::Relaxed);
+                self.extra.font_metrics_provider.query_normal_line_height(
+                    writing_mode.is_text_vertical(),
+                    font,
+                    font.font_size.used_size(),
+                )
+            },
             LineHeight::Number(number) => font.font_size.computed_size() * number.0,
             LineHeight::Length(length) => length.0,
         })
