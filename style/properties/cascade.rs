@@ -2355,6 +2355,11 @@ fn substitute_all(
         /// property it reaches reads the parent's font and line-height, so it gets no edge to the
         /// `FontUnits` or `LhUnits` node.
         in_font_property_chain: bool,
+        /// While [`resolve_font_property_chains`] resolves font-size's references: its winning
+        /// declaration's value, the only edges the `FontUnits` and `LhUnits` nodes get then.
+        /// font-size's cycle is with its own winner's references; another declaration, or
+        /// another font property's, or line-height's, is not in it.
+        font_size_pass: Option<&'d VariableValue>,
     }
 
     impl<'a, 'b: 'a, 'c, 'd> Context<'a, 'b, 'c, 'd> {
@@ -2473,12 +2478,20 @@ fn substitute_all(
     /// find their references resolved when `ensure_first_available_font` applies them.
     ///
     /// font-size's own references are cycle edges (css-properties-values-api), as in Chrome, so
-    /// they are resolved first, with their edges: what font-size reaches is then either in its
-    /// cycle (`--y: 1ex; font-size: calc(var(--y) * 3)` beside the weight gives `--y` its
-    /// initial value) or independent of the font, the same in either pass. Only a font property
-    /// whose winning declaration is decided by a `var()` that substitutes a revert keyword or by
-    /// a rule's cascade flags, or a chain through an `attr()` (whose value keeps its edges),
-    /// leaves a font property's reference unresolved for `ensure_first_available_font`.
+    /// they are resolved first, with their edges (`--y: 1ex; font-size: calc(var(--y) * 3)`
+    /// beside the weight gives `--y` its initial value). Only its winning declaration is in that
+    /// cycle: while its references are resolved, the `FontUnits` node's edges are that
+    /// declaration's references alone (`Context::font_size_pass`), not an overridden
+    /// font-size's, nor line-height's or the other font properties' (`--a: 1em; font-size:
+    /// var(--a); --y: 1lh; line-height: var(--y)` beside the weight gives `--y` the parent's
+    /// line-height, in Chrome, though `--y: 1lh; line-height: var(--y)` alone is a cycle). What
+    /// that pass reaches is in font-size's cycle, which the `FontUnits` node is part of, or does
+    /// not reach the node, so nothing font-related is applied before the chains.
+    ///
+    /// Only a font property whose winning declaration is decided by a `var()` that substitutes a
+    /// revert keyword or by a rule's cascade flags, or a chain through an `attr()` (whose value
+    /// keeps its edges), leaves a font property's reference unresolved for
+    /// `ensure_first_available_font`.
     fn resolve_font_property_chains<'a, 'b, 'c, 'd>(
         references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
         context: &mut Context<'a, 'b, 'c, 'd>,
@@ -2497,12 +2510,14 @@ fn substitute_all(
         // font-size's references first, as everywhere else: what they reach is in font-size's
         // cycle or reads nothing of the font, so its value is the same for both.
         if let Some(value) = winning_variable_value(PrioritaryPropertyId::FontSize, context) {
+            context.font_size_pass = Some(value);
             resolve_references_of(
                 value,
                 references_from_non_custom_properties,
                 context,
                 attribute_tracker,
             );
+            context.font_size_pass = None;
         }
         context.in_font_property_chain = true;
         for value in winners {
@@ -3306,7 +3321,10 @@ fn substitute_all(
                     attribute_tracker,
                 );
             }
-            if non_custom != SingleNonCustomReference::ColorScheme {
+            let font_size_pass = context
+                .font_size_pass
+                .filter(|_| non_custom != SingleNonCustomReference::ColorScheme);
+            if non_custom != SingleNonCustomReference::ColorScheme && font_size_pass.is_none() {
                 visit_font_property_references(
                     non_custom,
                     &var,
@@ -3319,28 +3337,34 @@ fn substitute_all(
                 );
             }
             let entry = &references_from_non_custom_properties[non_custom];
-            if let Some(values) = entry.as_ref() {
-                for value in values {
-                    // Traverse the non-custom property's declaration value(s), creating edges to
-                    // the custom properties they reference (directly or through a used fallback)
-                    // that might cycle back to this node. Note we traverse unregistered/universal
-                    // references too: while their own font-relative units are textual (resolved
-                    // against the parent, see `find_non_custom_references`), they may chain to a
-                    // registered property that does cycle back.
-                    let value = &value.variable_value;
-                    visit_value_references(
-                        &var,
-                        &value.references,
-                        &value.url_data,
-                        index,
-                        references_from_non_custom_properties,
-                        context,
-                        &mut lowlink,
-                        &mut self_ref,
-                        attribute_tracker,
-                        &mut Default::default(),
-                    );
-                }
+            // In the font-size pass, the `FontUnits` node's edges are font-size's winning
+            // declaration's references, and the `LhUnits` node has only its link to it.
+            let values: SmallVec<[&VariableValue; 2]> = match font_size_pass {
+                Some(value) if non_custom == SingleNonCustomReference::FontUnits => {
+                    smallvec::smallvec![value]
+                },
+                Some(_) => SmallVec::new(),
+                None => entry.iter().flatten().map(|v| &v.variable_value).collect(),
+            };
+            for value in values {
+                // Traverse the non-custom property's declaration value(s), creating edges to
+                // the custom properties they reference (directly or through a used fallback)
+                // that might cycle back to this node. Note we traverse unregistered/universal
+                // references too: while their own font-relative units are textual (resolved
+                // against the parent, see `find_non_custom_references`), they may chain to a
+                // registered property that does cycle back.
+                visit_value_references(
+                    &var,
+                    &value.references,
+                    &value.url_data,
+                    index,
+                    references_from_non_custom_properties,
+                    context,
+                    &mut lowlink,
+                    &mut self_ref,
+                    attribute_tracker,
+                    &mut Default::default(),
+                );
             }
             context.in_font_property_chain = in_font_property_chain;
         }
@@ -3432,6 +3456,7 @@ fn substitute_all(
         decls,
         cache: &mut *shorthand_cache,
         in_font_property_chain: false,
+        font_size_pass: None,
     };
     resolve_font_property_chains(
         references_from_non_custom_properties,
