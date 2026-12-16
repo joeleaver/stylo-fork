@@ -72,6 +72,10 @@ pub struct Device {
     used_root_font_metrics: RwLock<bool>,
     /// Whether any styles computed in the document relied on font metrics.
     used_font_metrics: AtomicBool,
+    /// Whether a media query read the initial font's face: a length in `ex`, `ch`, `cap`, `ic`,
+    /// `lh` or their root forms, which a media query resolves against the default computed
+    /// values' font (rinch#3746). `em` and `rem` read only its size.
+    used_media_query_font: AtomicBool,
     /// Whether any styles computed in the document relied on the viewport size
     /// by using vw/vh/vmin/vmax units.
     used_viewport_size: AtomicBool,
@@ -276,6 +280,18 @@ impl Device {
     /// Returns whether font metrics have been queried.
     pub fn used_font_metrics(&self) -> bool {
         self.used_font_metrics.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether a media query evaluated against this Device read the initial font's face
+    /// (rinch#3746): the embedder resolves that face before evaluating media queries only once
+    /// one has.
+    pub fn used_media_query_font(&self) -> bool {
+        self.used_media_query_font.load(Ordering::Relaxed)
+    }
+
+    /// Records that a media query read the initial font's face.
+    pub(crate) fn set_used_media_query_font(&self) {
+        self.used_media_query_font.store(true, Ordering::Relaxed);
     }
 
     /// Returns the body text color.

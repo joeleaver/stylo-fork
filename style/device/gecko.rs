@@ -64,6 +64,7 @@ impl Device {
             used_root_line_height: AtomicBool::new(false),
             used_root_font_metrics: RwLock::new(false),
             used_font_metrics: AtomicBool::new(false),
+            used_media_query_font: AtomicBool::new(false),
             used_viewport_size: AtomicBool::new(false),
             used_dynamic_viewport_size: AtomicBool::new(false),
             environment: CssEnvironment,
@@ -216,6 +217,7 @@ impl Device {
         self.used_root_line_height.store(false, Ordering::Relaxed);
         self.used_root_font_metrics = RwLock::new(false);
         self.used_font_metrics.store(false, Ordering::Relaxed);
+        self.used_media_query_font.store(false, Ordering::Relaxed);
         self.used_viewport_size.store(false, Ordering::Relaxed);
         self.used_dynamic_viewport_size
             .store(false, Ordering::Relaxed);

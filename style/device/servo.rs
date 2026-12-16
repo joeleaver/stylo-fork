@@ -117,6 +117,7 @@ impl Device {
             used_root_line_height: AtomicBool::new(false),
             used_root_font_metrics: RwLock::new(false),
             used_font_metrics: AtomicBool::new(false),
+            used_media_query_font: AtomicBool::new(false),
             used_viewport_size: AtomicBool::new(false),
             used_dynamic_viewport_size: AtomicBool::new(false),
             environment: CssEnvironment,

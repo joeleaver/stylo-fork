@@ -762,6 +762,13 @@ impl NoCalcLength {
             .builder
             .add_flags(ComputedValueFlags::USES_FONT_OR_WM_RELATIVE_UNITS);
 
+        // A media query resolves these against the initial font (`default_style`): its face,
+        // which an embedder resolving faces lazily has to have before it evaluates the query.
+        // `em` and `rem` read only the initial font-size (rinch#3746).
+        if context.in_media_query && !matches!(self.unit, LengthUnit::Em | LengthUnit::Rem) {
+            context.device().set_used_media_query_font();
+        }
+
         let reference_font_size = base_size.resolve(context);
         let length = self.value;
         match self.unit {
