@@ -463,6 +463,56 @@ impl<'a> Context<'a> {
             .query_font_metrics(vertical, font, size, flags, /* track_changes = */ true)
     }
 
+    /// Queries the current style's font metrics as `font-size-adjust: none` leaves them: the
+    /// first available font's own, which `font-size-adjust: from-font` reads its factor from.
+    /// While the property is being computed the style still holds the inherited
+    /// `font-size-adjust`, and a provider that applies it (rinch's, which reads the face at the
+    /// size the adjustment gives) would hand an adjusted ancestor's factor back (rinch#3701).
+    #[cfg(feature = "servo")]
+    pub fn query_unadjusted_font_metrics(
+        &self,
+        orientation: FontMetricsOrientation,
+        flags: QueryFontMetricsFlags,
+    ) -> FontMetrics {
+        use crate::values::computed::font::FontSizeAdjust;
+        let font = self.style().get_font();
+        if matches!(font.font_size_adjust, FontSizeAdjust::None) {
+            return self.query_font_metrics(FontBaseSize::CurrentStyle, orientation, flags);
+        }
+        let mut own = font.clone();
+        own.font_size_adjust = FontSizeAdjust::None;
+        self.query_font_metrics_of(&own, orientation, flags)
+    }
+
+    /// [`Self::query_font_metrics`] of the current style, with `font` in place of its font.
+    #[cfg(feature = "servo")]
+    fn query_font_metrics_of(
+        &self,
+        font: &crate::properties::style_structs::Font,
+        orientation: FontMetricsOrientation,
+        mut flags: QueryFontMetricsFlags,
+    ) -> FontMetrics {
+        if self.for_non_inherited_property {
+            self.rule_cache_conditions.borrow_mut().set_uncacheable();
+        }
+        self.builder
+            .add_flags(ComputedValueFlags::DEPENDS_ON_SELF_FONT_METRICS);
+        let size = font.font_size.used_size();
+        let wm = self.style().writing_mode;
+        let vertical = match orientation {
+            FontMetricsOrientation::MatchContextPreferHorizontal => {
+                wm.is_vertical() && wm.is_upright()
+            },
+            FontMetricsOrientation::MatchContextPreferVertical => wm.is_text_vertical(),
+            FontMetricsOrientation::Horizontal => false,
+        };
+        if !self.in_media_query {
+            flags |= QueryFontMetricsFlags::USE_USER_FONT_SET
+        }
+        self.device()
+            .query_font_metrics(vertical, font, size, flags, /* track_changes = */ true)
+    }
+
     /// The current viewport size, used to resolve viewport units.
     pub fn viewport_size_for_viewport_unit_resolution(
         &self,
