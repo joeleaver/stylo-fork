@@ -2355,9 +2355,6 @@ fn substitute_all(
         /// property it reaches reads the parent's font and line-height, so it gets no edge to the
         /// `FontUnits` or `LhUnits` node.
         in_font_property_chain: bool,
-        /// The custom properties font-size's declarations may reach. One of them keeps its edges
-        /// in a font property's chain too: font-size's own references are cycle edges.
-        font_size_chain: PrecomputedHashSet<Name>,
     }
 
     impl<'a, 'b: 'a, 'c, 'd> Context<'a, 'b, 'c, 'd> {
@@ -2475,17 +2472,18 @@ fn substitute_all(
     /// `LhUnits` node (`traverse`, `Context::in_font_property_chain`), and the font properties
     /// find their references resolved when `ensure_first_available_font` applies them.
     ///
-    /// font-size's own references are cycle edges (css-properties-values-api), as in Chrome, so a
-    /// custom property font-size's declarations may reach keeps its edges here too
-    /// (`Context::font_size_chain`). Only that case, or a font property whose winning declaration
-    /// is decided by a `var()` that substitutes a revert keyword or by a rule's cascade flags,
+    /// font-size's own references are cycle edges (css-properties-values-api), as in Chrome, so
+    /// they are resolved first, with their edges: what font-size reaches is then either in its
+    /// cycle (`--y: 1ex; font-size: calc(var(--y) * 3)` beside the weight gives `--y` its
+    /// initial value) or independent of the font, the same in either pass. Only a font property
+    /// whose winning declaration is decided by a `var()` that substitutes a revert keyword or by
+    /// a rule's cascade flags, or a chain through an `attr()` (whose value keeps its edges),
     /// leaves a font property's reference unresolved for `ensure_first_available_font`.
     fn resolve_font_property_chains<'a, 'b, 'c, 'd>(
         references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
         context: &mut Context<'a, 'b, 'c, 'd>,
         attribute_tracker: &mut AttributeTracker,
     ) {
-        let decls = context.decls;
         let mut ids = *PrioritaryPropertyId::first_available_font();
         ids.remove(PrioritaryPropertyId::FontSize);
         let winners: SmallVec<[&VariableValue; 4]> = ids
@@ -2496,69 +2494,70 @@ fn substitute_all(
             return;
         }
 
-        let mut reach = Reach::default();
-        let mut decl_index =
-            decls.prioritary_positions[PrioritaryPropertyId::FontSize as usize].most_important;
-        while decl_index != DeclarationIndex::MAX {
-            let decl = decls.longhand_declarations[decl_index as usize];
-            if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
-                let value = &v.value.variable_value;
-                walk_references(
-                    &value.references,
-                    false,
+        // font-size's references first, as everywhere else: what they reach is in font-size's
+        // cycle or reads nothing of the font, so its value is the same for both.
+        if let Some(value) = winning_variable_value(PrioritaryPropertyId::FontSize, context) {
+            resolve_references_of(
+                value,
+                references_from_non_custom_properties,
+                context,
+                attribute_tracker,
+            );
+        }
+        context.in_font_property_chain = true;
+        for value in winners {
+            resolve_references_of(
+                value,
+                references_from_non_custom_properties,
+                context,
+                attribute_tracker,
+            );
+        }
+        context.in_font_property_chain = false;
+    }
+
+    /// Resolves what `value` references, each reference from its own root, its fallback only
+    /// where it is used.
+    fn resolve_references_of<'a, 'b, 'c, 'd>(
+        value: &VariableValue,
+        references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
+        context: &mut Context<'a, 'b, 'c, 'd>,
+        attribute_tracker: &mut AttributeTracker,
+    ) {
+        let mut refs_stack = SmallVec::<[&References; 5]>::new();
+        refs_stack.push(&value.references);
+        while let Some(refs) = refs_stack.pop() {
+            for next in &refs.refs {
+                let var = match reference_target(
+                    next,
                     false,
                     &value.url_data,
                     context,
                     attribute_tracker,
-                    &mut reach,
-                );
-            }
-            decl_index = match decl.next_index {
-                0 => DeclarationIndex::MAX,
-                next => next,
-            };
-        }
-        context.font_size_chain = reach.vars;
-
-        context.in_font_property_chain = true;
-        for value in winners {
-            let mut refs_stack = SmallVec::<[&References; 5]>::new();
-            refs_stack.push(&value.references);
-            while let Some(refs) = refs_stack.pop() {
-                for next in &refs.refs {
-                    let var = match reference_target(
-                        next,
-                        false,
-                        &value.url_data,
-                        context,
-                        attribute_tracker,
-                    ) {
-                        ReferenceTarget::Var(var) => var,
-                        ReferenceTarget::Fallback => {
-                            if let Some(ref fallback) = next.fallback {
-                                refs_stack.push(&fallback.references);
-                            }
-                            continue;
-                        },
-                        ReferenceTarget::None => continue,
-                    };
-                    context.reset();
-                    traverse(
-                        var,
-                        references_from_non_custom_properties,
-                        context,
-                        attribute_tracker,
-                    );
-                    if !primary_is_valid(next, context, &mut ReferenceFlags::empty()) {
+                ) {
+                    ReferenceTarget::Var(var) => var,
+                    ReferenceTarget::Fallback => {
                         if let Some(ref fallback) = next.fallback {
                             refs_stack.push(&fallback.references);
                         }
+                        continue;
+                    },
+                    ReferenceTarget::None => continue,
+                };
+                context.reset();
+                traverse(
+                    var,
+                    references_from_non_custom_properties,
+                    context,
+                    attribute_tracker,
+                );
+                if !primary_is_valid(next, context, &mut ReferenceFlags::empty()) {
+                    if let Some(ref fallback) = next.fallback {
+                        refs_stack.push(&fallback.references);
                     }
                 }
             }
         }
-        context.in_font_property_chain = false;
-        context.font_size_chain = Default::default();
     }
 
     /// The value of the prioritary property `id`'s winning declaration, if it has references:
@@ -3169,9 +3168,8 @@ fn substitute_all(
                 let is_root = context.computed_context.is_root_element();
                 value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                 registered = !registration.is_universal();
-                reads_parent_font = context.in_font_property_chain
-                    && kind == SubstitutionFunctionKind::Var
-                    && !context.font_size_chain.contains(name);
+                reads_parent_font =
+                    context.in_font_property_chain && kind == SubstitutionFunctionKind::Var;
                 let has_dependency = value
                     .references
                     .flags
@@ -3283,8 +3281,9 @@ fn substitute_all(
                 });
             }
         } else if let VarType::NonCustom(non_custom) = var {
-            // What the node's edges reach is not in a font property's chain (only one of
-            // `font_size_chain` leads here from one), and reads the element's own font.
+            // What the node's edges reach is not in a font property's chain (only an `attr()`
+            // leads here from one, `resolve_font_property_chains`), and reads the element's
+            // own font.
             let in_font_property_chain =
                 std::mem::replace(&mut context.in_font_property_chain, false);
             // line-height's resolution depends on font-size's, so its node has a graph edge to the
@@ -3433,7 +3432,6 @@ fn substitute_all(
         decls,
         cache: &mut *shorthand_cache,
         in_font_property_chain: false,
-        font_size_chain: Default::default(),
     };
     resolve_font_property_chains(
         references_from_non_custom_properties,
