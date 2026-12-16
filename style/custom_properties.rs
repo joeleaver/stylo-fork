@@ -832,6 +832,25 @@ pub struct SubstitutionFunctionReference {
 }
 
 impl SubstitutionFunctionReference {
+    /// Whether substituting this reference, in the value whose serialization is `css`, may give
+    /// a `revert` or `revert-layer` keyword. A custom property's computed value is never a
+    /// CSS-wide keyword, so only an `attr()` (whose attribute may hold one) or a fallback that
+    /// spells one may. A fallback is read as text, so one with an `attr()`, an escape, or the
+    /// word `revert` anywhere in it (inside a nested fallback too) may; `var(--a, 40px)` may not.
+    pub fn may_substitute_revert(&self, css: &str) -> bool {
+        if self.substitution_kind == SubstitutionFunctionKind::Attr {
+            return true;
+        }
+        let Some(ref fallback) = self.fallback else {
+            return false;
+        };
+        let Some(text) = css.get(fallback.start.get()..self.end - 1) else {
+            return true;
+        };
+        let text = text.to_ascii_lowercase();
+        text.contains("revert") || text.contains("attr") || text.contains('\\')
+    }
+
     /// Whether we're an attr(... type(...)) reference.
     pub fn is_attr_with_type(&self) -> bool {
         self.substitution_kind == SubstitutionFunctionKind::Attr
