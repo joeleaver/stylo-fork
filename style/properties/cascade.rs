@@ -12,7 +12,8 @@ use crate::custom_properties::{
     get_attr_value_for_cycle_resolution, handle_invalid_at_computed_value_time,
     remove_and_insert_initial_value, substitute_references_if_needed_and_apply,
     ComputedCustomProperties, ComputedSubstitutionFunctions, Name, NonCustomReferenceMap,
-    ReferenceFlags, References, SingleNonCustomReference, SubstitutionFunctionKind, VariableValue,
+    ReferenceFlags, References, SingleNonCustomReference, SubstitutionFunctionKind,
+    SubstitutionFunctionReference, VariableValue,
 };
 use crate::dom::{AttributeTracker, DummyElementContext, ElementContext, TElement};
 #[cfg(feature = "gecko")]
@@ -1790,13 +1791,14 @@ impl<'a> Cascade<'a> {
     ///
     /// font-size, and what it depends on (font-family among them), is applied first and
     /// unconditionally: a custom property font-size references is in a cycle with this one, which
-    /// the traversal has already dealt with. The custom properties the others' declarations
-    /// reference have been resolved first too, where they can be (`substitute_all`, at the
-    /// `FontUnits` node). One that cannot, because it depends on the property being resolved (as
-    /// in `font-variation-settings: "opsz" calc(var(--x) / 1px)`, or through a second custom
-    /// property), is still pending here: a property whose winning declaration references it is
-    /// left for after the custom properties, so that it reads the resolved value, and the unit
-    /// reads that property's inherited value meanwhile, which is what Chrome computes too.
+    /// the traversal has already dealt with. The custom properties the others' winning
+    /// declarations reference have been resolved before anything else, against the parent's font
+    /// (`resolve_font_property_chains` in `substitute_all`), so here they are applied with their
+    /// final values. A reference can still be pending only where that pass left it to the
+    /// traversal: one font-size's declarations reach as well (in font-size's cycle), or one of a
+    /// declaration the pass did not take for the winner. A property whose winning declaration
+    /// references it is left for after the custom properties, so that it reads the resolved
+    /// value, and the unit reads that property's inherited value meanwhile.
     fn ensure_first_available_font(
         &mut self,
         context: &mut computed::Context,
@@ -2348,6 +2350,14 @@ fn substitute_all(
         decls: &'a Declarations<'d>,
         /// Shorthand cache, needed to apply prioritary properties.
         cache: &'a mut ShorthandsWithPropertyReferencesCache,
+        /// Whether the traversal is resolving the references of a property the first available
+        /// font depends on, other than font-size ([`resolve_font_property_chains`]): a custom
+        /// property it reaches reads the parent's font and line-height, so it gets no edge to the
+        /// `FontUnits` or `LhUnits` node.
+        in_font_property_chain: bool,
+        /// The custom properties font-size's declarations may reach. One of them keeps its edges
+        /// in a font property's chain too: font-size's own references are cycle edges.
+        font_size_chain: PrecomputedHashSet<Name>,
     }
 
     impl<'a, 'b: 'a, 'c, 'd> Context<'a, 'b, 'c, 'd> {
@@ -2447,6 +2457,154 @@ fn substitute_all(
                 );
             },
         }
+    }
+
+    /// Resolves, before any other custom property, the ones that the properties the first
+    /// available font depends on reach from their winning declarations, font-size apart: a
+    /// font-relative unit (`em`, `ex`, `ch`, `cap`, `ic`, `lh`) in one of them reads the parent's
+    /// font and line-height, and the value is that one wherever the property is read.
+    ///
+    /// Chrome computes these so: it applies the font properties together and builds the font once
+    /// they all are, so a custom property it resolves for one of them sees the inherited font,
+    /// the line-height the parent's too. `--y: 2lh; font-weight: calc(var(--y) / 1px * 20);
+    /// line-height: 30px` under a parent with a 20px line-height gives `--y` 40px and the weight
+    /// 800, whatever the element's own font-size, and a `--x: 10ch` beside it reads the face at
+    /// that weight. With `--x` itself in the chain (`font-weight: calc(var(--x) / 1px * 8)`),
+    /// `--x` reads the parent's font. Nothing font-related is applied before this, so the
+    /// builder's font is still the inherited one; the values get no edge to the `FontUnits` or
+    /// `LhUnits` node (`traverse`, `Context::in_font_property_chain`), and the font properties
+    /// find their references resolved when `ensure_first_available_font` applies them.
+    ///
+    /// font-size's own references are cycle edges (css-properties-values-api), as in Chrome, so a
+    /// custom property font-size's declarations may reach keeps its edges here too
+    /// (`Context::font_size_chain`). Only that case, or a font property whose winning declaration
+    /// is decided by a `var()` that substitutes a revert keyword or by a rule's cascade flags,
+    /// leaves a font property's reference unresolved for `ensure_first_available_font`.
+    fn resolve_font_property_chains<'a, 'b, 'c, 'd>(
+        references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
+        context: &mut Context<'a, 'b, 'c, 'd>,
+        attribute_tracker: &mut AttributeTracker,
+    ) {
+        let decls = context.decls;
+        let mut ids = *PrioritaryPropertyId::first_available_font();
+        ids.remove(PrioritaryPropertyId::FontSize);
+        let winners: SmallVec<[&VariableValue; 4]> = ids
+            .iter()
+            .filter_map(|id| winning_variable_value(id, context))
+            .collect();
+        if winners.is_empty() {
+            return;
+        }
+
+        let mut reach = Reach::default();
+        let mut decl_index =
+            decls.prioritary_positions[PrioritaryPropertyId::FontSize as usize].most_important;
+        while decl_index != DeclarationIndex::MAX {
+            let decl = decls.longhand_declarations[decl_index as usize];
+            if let PropertyDeclaration::WithVariables(ref v) = *decl.decl {
+                let value = &v.value.variable_value;
+                walk_references(
+                    &value.references,
+                    false,
+                    false,
+                    &value.url_data,
+                    context,
+                    attribute_tracker,
+                    &mut reach,
+                );
+            }
+            decl_index = match decl.next_index {
+                0 => DeclarationIndex::MAX,
+                next => next,
+            };
+        }
+        context.font_size_chain = reach.vars;
+
+        context.in_font_property_chain = true;
+        for value in winners {
+            let mut refs_stack = SmallVec::<[&References; 5]>::new();
+            refs_stack.push(&value.references);
+            while let Some(refs) = refs_stack.pop() {
+                for next in &refs.refs {
+                    let var = match reference_target(
+                        next,
+                        false,
+                        &value.url_data,
+                        context,
+                        attribute_tracker,
+                    ) {
+                        ReferenceTarget::Var(var) => var,
+                        ReferenceTarget::Fallback => {
+                            if let Some(ref fallback) = next.fallback {
+                                refs_stack.push(&fallback.references);
+                            }
+                            continue;
+                        },
+                        ReferenceTarget::None => continue,
+                    };
+                    context.reset();
+                    traverse(
+                        var,
+                        references_from_non_custom_properties,
+                        context,
+                        attribute_tracker,
+                    );
+                    if !primary_is_valid(next, context, &mut ReferenceFlags::empty()) {
+                        if let Some(ref fallback) = next.fallback {
+                            refs_stack.push(&fallback.references);
+                        }
+                    }
+                }
+            }
+        }
+        context.in_font_property_chain = false;
+        context.font_size_chain = Default::default();
+    }
+
+    /// The value of the prioritary property `id`'s winning declaration, if it has references:
+    /// the first of its declarations, from the most important, that the cascade would not skip,
+    /// counting the revert keywords among them. Before any of them is applied, so
+    /// `Cascade::reverted` holds none for `id`.
+    fn winning_variable_value<'a, 'b, 'c, 'd>(
+        id: PrioritaryPropertyId,
+        context: &Context<'a, 'b, 'c, 'd>,
+    ) -> Option<&'d VariableValue> {
+        let decls = context.decls;
+        let longhand_id = id.to_longhand();
+        let mut reverted: Option<(CascadePriority, RevertKind)> = None;
+        let mut decl_index = decls.prioritary_positions[id as usize].most_important;
+        while decl_index != DeclarationIndex::MAX {
+            let decl = decls.longhand_declarations[decl_index as usize];
+            decl_index = match decl.next_index {
+                0 => DeclarationIndex::MAX,
+                next => next,
+            };
+            if context.cascade.skips_longhand_declaration(
+                context.computed_context,
+                longhand_id,
+                decl.priority,
+            ) {
+                continue;
+            }
+            if let Some((reverted_priority, revert_kind)) = reverted {
+                if !reverted_priority.allows_when_reverted(&decl.priority, revert_kind) {
+                    continue;
+                }
+            }
+            if let Some(revert_kind) = decl
+                .decl
+                .get_css_wide_keyword()
+                .and_then(|keyword| keyword.revert_kind())
+            {
+                reverted = Some((decl.priority, revert_kind));
+                continue;
+            }
+            return match *decl.decl {
+                PropertyDeclaration::WithVariables(ref v) => Some(&v.value.variable_value),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// What [`may_reach`] gathers while walking the substitution graph.
@@ -2644,9 +2802,12 @@ fn substitute_all(
 
     /// Whether a property the first available font depends on that is postponed
     /// (`Cascade::postponed_prioritary`) has a declaration that may lead to the `LhUnits` node: a
-    /// line-height unit is then in a cycle with line-height itself, through that property (as
-    /// in `--y: 2lh; font-weight: calc(var(--y) / 1px * 20)`), so line-height is left for after
-    /// the custom properties too, and the unit reads the inherited line-height. Chrome reads it so.
+    /// line-height unit is then in a cycle with line-height itself, through that property, so
+    /// line-height is left for after the custom properties too, and the unit reads the inherited
+    /// line-height. A property is postponed only in the cases `resolve_font_property_chains`
+    /// leaves to the traversal (a reference in font-size's cycle as well); `--y: 2lh;
+    /// font-weight: calc(var(--y) / 1px * 20)` is resolved by that pass, the weight then applied
+    /// before any unit reads it, as in Chrome.
     fn line_height_waits<'a, 'b, 'c, 'd>(
         references_from_non_custom_properties: &NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
         context: &mut Context<'a, 'b, 'c, 'd>,
@@ -2702,6 +2863,10 @@ fn substitute_all(
     /// it is fully resolved by the time its edge is visited and leaves `lowlink` unchanged. For
     /// `LhUnits`, a path through the `FontUnits` node counts as leading back while that node is
     /// on the stack (`may_reach`).
+    ///
+    /// `resolve_font_property_chains` resolves the winning declarations' references before the
+    /// traversal, so these edges find a reference pending only in the cases that pass leaves to
+    /// it, or in a declaration that is not the winner.
     fn visit_font_property_references<'a, 'b, 'c, 'd>(
         target: SingleNonCustomReference,
         var: &VarType,
@@ -2793,43 +2958,21 @@ fn substitute_all(
         while let Some(refs) = refs_stack.pop() {
             *non_custom_references |= refs.flags;
             for next in &refs.refs {
-                if next.substitution_kind == SubstitutionFunctionKind::Env {
-                    // env() doesn't reference custom properties, so it never participates in
-                    // cycles; its fallback is used only when the environment doesn't provide
-                    // the variable.
-                    let device = context.stylist.device();
-                    let present = device
-                        .environment()
-                        .get(&next.name, device, url_data)
-                        .is_some();
-                    if !present {
+                let next_var = match reference_target(
+                    next,
+                    matches!(var, VarType::Attr(..)),
+                    url_data,
+                    context,
+                    attribute_tracker,
+                ) {
+                    ReferenceTarget::Var(next_var) => next_var,
+                    ReferenceTarget::Fallback => {
                         if let Some(ref fallback) = next.fallback {
                             refs_stack.push(&fallback.references);
                         }
-                    }
-                    continue;
-                }
-
-                let next_var = if next.substitution_kind == SubstitutionFunctionKind::Attr {
-                    // An type()-less attr() within attr(... type()) can still have nested
-                    // references.
-                    let can_chain = next.is_attr_with_type() || matches!(var, VarType::Attr(..));
-                    if !can_chain {
                         continue;
-                    }
-                    if context.map().get_attr(&next.name).is_none() {
-                        if let Ok(val) = get_attr_value_for_cycle_resolution(
-                            &next.name,
-                            &next.attribute_data,
-                            url_data,
-                            attribute_tracker,
-                        ) {
-                            context.map_mut().insert_attr(&next.name, val);
-                        }
-                    }
-                    VarType::Attr(next.name.clone())
-                } else {
-                    VarType::Custom(next.name.clone())
+                    },
+                    ReferenceTarget::None => continue,
                 };
 
                 visit_link(
@@ -2842,37 +2985,102 @@ fn substitute_all(
                     attribute_tracker,
                 );
 
-                // Now that the primary reference has been resolved, classify it to
-                // decide whether its fallback is used.
-                let kind = next.substitution_kind;
-                let resolved = match kind {
-                    SubstitutionFunctionKind::Var => {
-                        let registration =
-                            context.stylist.get_custom_property_registration(&next.name);
-                        context.map().get_var(registration, &next.name)
-                    },
-                    SubstitutionFunctionKind::Attr => context.map().get_attr(&next.name),
-                    SubstitutionFunctionKind::Env => unreachable!("Handled above"),
-                };
-                // The primary is guaranteed-invalid if it's absent from the map, or still
-                // present but unresolved (i.e. part of a cycle currently being resolved).
-                let mut primary_valid = false;
-                if let Some(resolved) = resolved {
-                    if let Some(v) = resolved.as_universal() {
-                        primary_valid = !v.has_references();
-                        *non_custom_references |= v.references.flags;
-                    } else {
-                        // Resolved and computed value, no other custom references left.
-                        primary_valid = true;
-                    }
-                }
-
-                if !primary_valid {
+                if !primary_is_valid(next, context, non_custom_references) {
                     if let Some(ref fallback) = next.fallback {
                         refs_stack.push(&fallback.references);
                     }
                 }
             }
+        }
+    }
+
+    /// What a reference in a value leads the traversal to.
+    enum ReferenceTarget {
+        /// A custom property or `attr()` to visit; its fallback is used if it is then invalid.
+        Var(VarType),
+        /// Nothing to visit, and the fallback is used (an `env()` the environment lacks).
+        Fallback,
+        /// Nothing to visit, and the fallback is not used.
+        None,
+    }
+
+    /// Classifies the reference `next`, in a value that is an `attr()`'s when `in_attr`, for the
+    /// traversal. An `attr()` is read into the map here.
+    fn reference_target<'a, 'b, 'c, 'd>(
+        next: &SubstitutionFunctionReference,
+        in_attr: bool,
+        url_data: &UrlExtraData,
+        context: &mut Context<'a, 'b, 'c, 'd>,
+        attribute_tracker: &mut AttributeTracker,
+    ) -> ReferenceTarget {
+        match next.substitution_kind {
+            SubstitutionFunctionKind::Env => {
+                // env() doesn't reference custom properties, so it never participates in
+                // cycles; its fallback is used only when the environment doesn't provide
+                // the variable.
+                let device = context.stylist.device();
+                let present = device
+                    .environment()
+                    .get(&next.name, device, url_data)
+                    .is_some();
+                if present {
+                    ReferenceTarget::None
+                } else {
+                    ReferenceTarget::Fallback
+                }
+            },
+            SubstitutionFunctionKind::Attr => {
+                // An type()-less attr() within attr(... type()) can still have nested
+                // references.
+                if !(next.is_attr_with_type() || in_attr) {
+                    return ReferenceTarget::None;
+                }
+                if context.map().get_attr(&next.name).is_none() {
+                    if let Ok(val) = get_attr_value_for_cycle_resolution(
+                        &next.name,
+                        &next.attribute_data,
+                        url_data,
+                        attribute_tracker,
+                    ) {
+                        context.map_mut().insert_attr(&next.name, val);
+                    }
+                }
+                ReferenceTarget::Var(VarType::Attr(next.name.clone()))
+            },
+            SubstitutionFunctionKind::Var => {
+                ReferenceTarget::Var(VarType::Custom(next.name.clone()))
+            },
+        }
+    }
+
+    /// Whether the custom property or `attr()` that `next` names is valid once the traversal has
+    /// visited it, which decides whether `next`'s fallback is used. The flags of a value with
+    /// references left are added to `non_custom_references`.
+    fn primary_is_valid<'a, 'b, 'c, 'd>(
+        next: &SubstitutionFunctionReference,
+        context: &Context<'a, 'b, 'c, 'd>,
+        non_custom_references: &mut ReferenceFlags,
+    ) -> bool {
+        let resolved = match next.substitution_kind {
+            SubstitutionFunctionKind::Var => {
+                let registration = context.stylist.get_custom_property_registration(&next.name);
+                context.map().get_var(registration, &next.name)
+            },
+            SubstitutionFunctionKind::Attr => context.map().get_attr(&next.name),
+            SubstitutionFunctionKind::Env => unreachable!("Not visited"),
+        };
+        // The primary is guaranteed-invalid if it's absent from the map, or still
+        // present but unresolved (i.e. part of a cycle currently being resolved).
+        match resolved {
+            None => false,
+            Some(resolved) => match resolved.as_universal() {
+                Some(v) => {
+                    *non_custom_references |= v.references.flags;
+                    !v.has_references()
+                },
+                // Resolved and computed value, no other custom references left.
+                None => true,
+            },
         }
     }
 
@@ -2937,6 +3145,9 @@ fn substitute_all(
         // of the match so we can create the corresponding nodes once we've pushed this variable.
         let mut value_non_custom_refs = ReferenceFlags::empty();
         let mut registered = false;
+        // Whether this value's font-relative units read the parent's font and line-height: it is
+        // first reached from a font property's declaration (`resolve_font_property_chains`).
+        let mut reads_parent_font = false;
         let value = match var {
             VarType::Custom(ref name) | VarType::Attr(ref name) => {
                 let map = &context.computed_context.builder.substitution_functions;
@@ -2958,6 +3169,9 @@ fn substitute_all(
                 let is_root = context.computed_context.is_root_element();
                 value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                 registered = !registration.is_universal();
+                reads_parent_font = context.in_font_property_chain
+                    && kind == SubstitutionFunctionKind::Var
+                    && !context.font_size_chain.contains(name);
                 let has_dependency = value
                     .references
                     .flags
@@ -3052,6 +3266,11 @@ fn substitute_all(
             let is_root = context.computed_context.is_root_element();
             if registered && !value_non_custom_refs.is_empty() {
                 value_non_custom_refs.for_each_non_custom(is_root, |r| {
+                    // In a font property's chain, the font and line-height are still the
+                    // parent's when the value is computed: nothing font-related has been applied.
+                    if reads_parent_font && r != SingleNonCustomReference::ColorScheme {
+                        return;
+                    }
                     visit_link(
                         VarType::NonCustom(r),
                         index,
@@ -3064,6 +3283,10 @@ fn substitute_all(
                 });
             }
         } else if let VarType::NonCustom(non_custom) = var {
+            // What the node's edges reach is not in a font property's chain (only one of
+            // `font_size_chain` leads here from one), and reads the element's own font.
+            let in_font_property_chain =
+                std::mem::replace(&mut context.in_font_property_chain, false);
             // line-height's resolution depends on font-size's, so its node has a graph edge to the
             // font-size node. This is needed for cycle detection (not just application order, which
             // `prioritary_property_dependencies(LineHeight)` handles): it puts the line-height node
@@ -3120,6 +3343,7 @@ fn substitute_all(
                     );
                 }
             }
+            context.in_font_property_chain = in_font_property_chain;
         }
 
         context.var_info[index].lowlink = lowlink;
@@ -3208,13 +3432,16 @@ fn substitute_all(
         cascade: &mut *cascade,
         decls,
         cache: &mut *shorthand_cache,
+        in_font_property_chain: false,
+        font_size_chain: Default::default(),
     };
-    let mut first = true;
+    resolve_font_property_chains(
+        references_from_non_custom_properties,
+        &mut context,
+        attr_tracker,
+    );
     let mut run_one = |var: VarType| {
-        if !first {
-            context.reset();
-        }
-        first = false;
+        context.reset();
         traverse(
             var,
             references_from_non_custom_properties,
