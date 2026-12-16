@@ -2413,8 +2413,9 @@ fn substitute_all(
                 );
             },
             SingleNonCustomReference::LhUnits => {
-                // The properties `FontUnits` postponed whose references are resolved now (the
-                // node's edges) are applied first. Line-height is computed without the others,
+                // The properties the first available font depends on that are not applied yet
+                // (postponed by `FontUnits`, or all of them when it was in a cycle) and whose
+                // references are resolved now (the node's edges) are applied first. Line-height is computed without the others,
                 // at their inherited values, unless it is in a cycle with one of them.
                 context.cascade.ensure_first_available_font(
                     context.computed_context,
@@ -2686,9 +2687,10 @@ fn substitute_all(
     /// declarations of the properties the first available font depends on reference, so that they
     /// are resolved before the node is applied, whatever order the custom properties are visited
     /// in. For `FontUnits`, the properties not applied yet but font-size (whose references are
-    /// edges already), applied by `ensure_first_available_font`; for `LhUnits`, the ones that
-    /// function postponed (`Cascade::postponed_prioritary`), which line-height depends on as well:
-    /// their references could lead back to `FontUnits`, but resolved now, the properties are
+    /// edges already), applied by `ensure_first_available_font`; for `LhUnits`, the same set,
+    /// which is then the ones that function postponed (or all of them when `FontUnits` was in a
+    /// cycle), and which line-height depends on as well: their references could lead back to
+    /// `FontUnits`, but resolved now, the properties are
     /// applied before line-height is, as in `--x: 10ex; --y: 1lh; font-weight:
     /// calc(var(--x) / 1px * 8); line-height: 2ch`, where Chrome reads `--y` with the final
     /// weight.
