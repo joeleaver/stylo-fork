@@ -113,7 +113,23 @@ PRIORITARY_PROPERTY_DEPENDENCIES = {
     ],
     # Various font properties affect primary font selection, which affect all other
     # lengths (other than font-size) via font-relative units.
-    "font-size-adjust": ["appearance"],
+    #
+    # `font-size-adjust: from-font` reads the first available font's own aspect, so every
+    # other property that font depends on is applied first: the element's own weight, width,
+    # style, optical sizing and variation axes choose and shape the face it reads, not the
+    # parent's, as in Chrome (rinch#3719).
+    "font-size-adjust": [
+        "appearance",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-width",
+        "font-style",
+        "font-optical-sizing",
+        "font-variation-settings",
+        "writing-mode",
+        "text-orientation",
+    ],
     "font-weight": ["appearance"],
     "font-width": ["appearance"],
     "font-style": ["appearance"],
@@ -164,6 +180,10 @@ FIRST_AVAILABLE_FONT_PROPERTIES = set(
     ]
 )
 assert FIRST_AVAILABLE_FONT_PROPERTIES <= PRIORITARY_PROPERTIES
+# `from-font` reads the font the others choose (see font-size-adjust's dependencies).
+assert FIRST_AVAILABLE_FONT_PROPERTIES - set(["font-size-adjust"]) <= set(
+    PRIORITARY_PROPERTY_DEPENDENCIES["font-size-adjust"]
+)
 
 VISITED_DEPENDENT_PROPERTIES = set(
     [

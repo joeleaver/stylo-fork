@@ -1814,27 +1814,58 @@ impl<'a> Cascade<'a> {
             PrioritaryPropertyId::FontSize,
         );
         for id in PrioritaryPropertyId::first_available_font().iter() {
-            if self.ensured_prioritary.contains(id) {
-                continue;
-            }
-            self.ensured_prioritary.insert(id);
-            for dep in id.dependencies().iter() {
+            self.ensure_first_available_font_property(context, decls, cache, attribute_tracker, id);
+        }
+    }
+
+    /// Applies `id`, one of the properties the first available font depends on, after its
+    /// dependencies, unless its winning declaration has a reference not resolved yet (see
+    /// `ensure_first_available_font`), or one of the font properties it depends on is postponed
+    /// for that reason: font-size-adjust reads the font the others choose (`from-font`), so it
+    /// waits for them. A postponed property is tried again at each call, as the references it
+    /// waits for get resolved. Returns whether `id` is applied.
+    fn ensure_first_available_font_property(
+        &mut self,
+        context: &mut computed::Context,
+        decls: &Declarations,
+        cache: &mut ShorthandsWithPropertyReferencesCache,
+        attribute_tracker: &mut AttributeTracker,
+        id: PrioritaryPropertyId,
+    ) -> bool {
+        if self.ensured_prioritary.contains(id) {
+            return true;
+        }
+        self.ensured_prioritary.insert(id);
+        let mut waits = false;
+        for dep in id.dependencies().iter() {
+            if PrioritaryPropertyId::first_available_font().contains(dep) {
+                waits |= !self.ensure_first_available_font_property(
+                    context,
+                    decls,
+                    cache,
+                    attribute_tracker,
+                    dep,
+                );
+            } else {
                 self.ensure_prioritary_property(context, decls, cache, attribute_tracker, dep);
             }
-            if self.apply_prioritary_declarations(
+        }
+        if !waits
+            && self.apply_prioritary_declarations(
                 context,
                 decls,
                 cache,
                 id,
                 attribute_tracker,
                 /* postpone_pending = */ true,
-            ) {
-                self.postponed_prioritary.remove(id);
-            } else {
-                self.ensured_prioritary.remove(id);
-                self.postponed_prioritary.insert(id);
-            }
+            )
+        {
+            self.postponed_prioritary.remove(id);
+            return true;
         }
+        self.ensured_prioritary.remove(id);
+        self.postponed_prioritary.insert(id);
+        false
     }
 
     /// Whether every custom property and `attr()` that substituting `references` reads has been
