@@ -893,6 +893,14 @@ impl ToComputedValue for specified::FontSizeAdjust {
             #[cfg(feature = "gecko")]
             let metrics = context.query_font_metrics(FontBaseSize::CurrentStyle, orient, flags);
             let font_size = context.style().get_font().clone_font_size().used_size.0;
+            // rinch's provider reads each metric at Chrome's effective font size, whole
+            // hundredths rounded down, so the aspect is over that size: `from-font` leaves a
+            // size like 13.3333px alone, as in Chrome 159 (rinch#3864).
+            #[cfg(feature = "servo")]
+            let font_size = match (font_size.px() * 100.0).floor() / 100.0 {
+                effective if effective > 0.0 => Length::new(effective),
+                _ => font_size,
+            };
             (metrics, font_size)
         };
 
