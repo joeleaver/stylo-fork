@@ -1017,6 +1017,11 @@ impl FontSize {
         if size.px() >= LIMIT {
             return CSSPixelLength::new(LIMIT);
         }
+        // Chrome does not round, so the servo build only limits the size (rinch#3861): rinch
+        // bounds the font instances where it makes them, drawing text at whole 1/64 px.
+        if cfg!(feature = "servo") {
+            return size;
+        }
         let d = size.px() * SCALE_PLUS_ONE;
         let t = d - size.px();
         CSSPixelLength::new(d - t)
