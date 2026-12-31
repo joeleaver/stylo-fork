@@ -957,7 +957,11 @@ where
                             &sib,
                             ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
                         ) {
-                            return;
+                            // No anchor among this ancestor's siblings from here on. The
+                            // anchor may still be a sibling of an ancestor further up: under
+                            // `:has(~ .b .c)` only `.b` is searched for as a sibling, the
+                            // elements between it and `.c` are not.
+                            break;
                         }
                         self.handle_anchor(sib, invalidation.dependency, invalidation.host);
                         sibling = sib.prev_sibling_element();
