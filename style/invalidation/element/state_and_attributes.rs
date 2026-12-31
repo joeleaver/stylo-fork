@@ -106,13 +106,20 @@ where
 {
     context.for_invalidation_comparison(|context| {
         context.nest_for_scope_condition(scope, |context| {
-            let matches_now = matches_selector_kleene(
-                &dependency.selector,
-                dependency.selector_offset,
-                None,
-                element,
-                context,
-            );
+            // This can be the first time the selector is tried on this element: a
+            // class it just got is what files it under `.c`. If the selector does
+            // not match, the element is not restyled, so nothing else would leave
+            // the flags a later DOM mutation looks for (`.a + .c`: the parent's
+            // `HAS_SLOW_SELECTOR_LATER_SIBLINGS`).
+            let matches_now = context.with_selector_flags(|context| {
+                matches_selector_kleene(
+                    &dependency.selector,
+                    dependency.selector_offset,
+                    None,
+                    element,
+                    context,
+                )
+            });
 
             // If the previous dependency was a scope dependency (i.e. by `scope` is set),
             // possible change in scope element is encapsulated in `:scope`, whose
