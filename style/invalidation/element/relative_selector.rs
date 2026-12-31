@@ -1132,13 +1132,13 @@ where
                 if !dependency_may_be_relevant(d, &element, false) {
                     continue;
                 }
-                if !matches_selector(
-                    &d.selector,
-                    d.selector_offset,
-                    None,
-                    &element,
-                    self.matching_context(),
-                ) {
+                // Leave selector flags: while the `:has()` did not match, matching the
+                // element stopped there and never came to the `+` of `.a + .b:has(.c)`.
+                // If the rest does not match now, the element is not restyled either.
+                let matched = self.matching_context().with_selector_flags(|context| {
+                    matches_selector(&d.selector, d.selector_offset, None, &element, context)
+                });
+                if !matched {
                     continue;
                 }
 
