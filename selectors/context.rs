@@ -374,6 +374,20 @@ where
         result
     }
 
+    /// Run the given matching function leaving selector flags on the elements it
+    /// tries, as a match for styling does.
+    #[inline]
+    pub fn with_selector_flags<Fun, R>(&mut self, f: Fun) -> R
+    where
+        Fun: FnOnce(&mut Self) -> R,
+    {
+        let prev = self.needs_selector_flags;
+        self.needs_selector_flags = NeedsSelectorFlags::Yes;
+        let result = f(self);
+        self.needs_selector_flags = prev;
+        result
+    }
+
     /// The case-sensitivity for class and ID selectors
     #[inline]
     pub fn classes_and_ids_case_sensitivity(&self) -> CaseSensitivity {

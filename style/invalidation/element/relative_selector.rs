@@ -266,8 +266,11 @@ where
     /// Snapshot containing changes to invalidate against.
     /// Can be None if it's a DOM mutation.
     pub snapshot_table: Option<&'b ServoElementSnapshotTable>,
-    /// Callback to trigger when the subject element is invalidated.
-    pub invalidated: fn(E, &InvalidationResult),
+    /// Callback to trigger for each anchor tried: the anchor, the dependency of the selector
+    /// outside the `:has()` that was tried on it, and what that invalidated. The result is empty
+    /// if the selector does not match the anchor now. A host whose snapshots span several DOM
+    /// mutations can keep the pair (a clone of the dependency) to try it again later.
+    pub invalidated: fn(E, &Dependency, &InvalidationResult),
     /// The traversal map that should be used to process invalidations.
     pub sibling_traversal_map: SiblingTraversalMap<E>,
     /// Marker for 'a lifetime.
@@ -957,7 +960,11 @@ where
                             &sib,
                             ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING,
                         ) {
-                            return;
+                            // No anchor among this ancestor's siblings from here on. The
+                            // anchor may still be a sibling of an ancestor further up: under
+                            // `:has(~ .b .c)` only `.b` is searched for as a sibling, the
+                            // elements between it and `.c` are not.
+                            break;
                         }
                         self.handle_anchor(sib, invalidation.dependency, invalidation.host);
                         sibling = sib.prev_sibling_element();
@@ -1016,7 +1023,7 @@ where
             traversal_map: &self.sibling_traversal_map,
         };
         let result = TreeStyleInvalidator::new(element, None, &mut processor).invalidate();
-        (self.invalidated)(element, &result);
+        (self.invalidated)(element, outer_dependency, &result);
     }
 
     /// Does this relative selector dependency have its relative selector in the subject position?
@@ -1128,13 +1135,13 @@ where
                 if !dependency_may_be_relevant(d, &element, false) {
                     continue;
                 }
-                if !matches_selector(
-                    &d.selector,
-                    d.selector_offset,
-                    None,
-                    &element,
-                    self.matching_context(),
-                ) {
+                // Leave selector flags: while the `:has()` did not match, matching the
+                // element stopped there and never came to the `+` of `.a + .b:has(.c)`.
+                // If the rest does not match now, the element is not restyled either.
+                let matched = self.matching_context().with_selector_flags(|context| {
+                    matches_selector(&d.selector, d.selector_offset, None, &element, context)
+                });
+                if !matched {
                     continue;
                 }
 
